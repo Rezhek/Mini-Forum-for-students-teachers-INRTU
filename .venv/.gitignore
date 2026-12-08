@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.env
+.idea/
+*.db
+*.sqlite
+*.sqlite3
+app/static/avatars/*
+!app/static/avatars/.gitkeep
