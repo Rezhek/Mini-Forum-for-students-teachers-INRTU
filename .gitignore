@@ -10,5 +10,3 @@ env/
 *.db
 *.sqlite
 *.sqlite3
-app/static/avatars/*
-!app/static/avatars/.gitkeep
