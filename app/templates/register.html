@@ -14,19 +14,71 @@
 
     <form method="post" action="/register">
         <div>
+            <label for="role">Кто вы:</label><br>
+            <select id="role" name="role" required>
+                <option value="student" {% if role == 'student' %}selected{% endif %}>Студент</option>
+                <option value="teacher" {% if role == 'teacher' %}selected{% endif %}>Преподаватель</option>
+            </select>
+        </div>
+        <br>
+        <div>
+            <label for="full_name">ФИО:</label><br>
+            <input id="full_name" type="text" name="full_name" value="{{ full_name or '' }}" required>
+        </div>
+        <br>
+        <div id="student-fields">
+            <label for="group_name">Учебная группа:</label><br>
+            <input id="group_name" type="text" name="group_name" value="{{ group_name or '' }}">
+        </div>
+        <div id="teacher-fields">
+            <label for="position">Должность:</label><br>
+            <input id="position" type="text" name="position" value="{{ position or '' }}">
+            <br><br>
+            <label for="irnitu_url">Ссылка на страницу на сайте ИрНИТУ:</label><br>
+            <input id="irnitu_url" type="url" name="irnitu_url" value="{{ irnitu_url or '' }}" placeholder="https://www.istu.edu/">
+        </div>
+        <br>
+        <div>
+            <label for="institute">Институт:</label><br>
+            <input id="institute" type="text" name="institute" value="{{ institute or '' }}" required>
+        </div>
+        <br>
+        <div>
             <label for="username">Логин:</label><br>
-            <input id="username" type="text" name="username" value="{{ username or '' }}" required>
+            <input id="username" type="text" name="username" value="{{ username or '' }}" minlength="3" required>
         </div>
         <br>
         <div>
             <label for="password">Пароль:</label><br>
-            <input id="password" type="password" name="password" required>
+            <input id="password" type="password" name="password" minlength="4" required>
         </div>
         <br>
         <button type="submit">Зарегистрироваться</button>
     </form>
 
+    <p>После регистрации вы сможете просматривать форум. Для публикации сообщений профиль должен пройти проверку модератором или администратором.</p>
     <p><a href="/login">Уже есть аккаунт? Войти</a></p>
     <p><a href="/">На главную</a></p>
+
+    <script>
+        const roleSelect = document.getElementById('role');
+        const studentFields = document.getElementById('student-fields');
+        const teacherFields = document.getElementById('teacher-fields');
+        const groupInput = document.getElementById('group_name');
+        const positionInput = document.getElementById('position');
+        const urlInput = document.getElementById('irnitu_url');
+
+        function updateRoleFields() {
+            const isStudent = roleSelect.value === 'student';
+            studentFields.hidden = !isStudent;
+            teacherFields.hidden = isStudent;
+            groupInput.required = isStudent;
+            positionInput.required = !isStudent;
+            urlInput.required = !isStudent;
+        }
+
+        roleSelect.addEventListener('change', updateRoleFields);
+        updateRoleFields();
+    </script>
 </body>
 </html>

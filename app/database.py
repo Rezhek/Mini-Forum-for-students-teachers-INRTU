@@ -1,5 +1,6 @@
 import os
 import sqlite3
+
 from app.config import config
 
 
@@ -7,19 +8,36 @@ def get_db_path() -> str:
     db_path = config.DATABASE_URL
     if db_path.startswith("sqlite:///"):
         db_path = db_path.replace("sqlite:///", "", 1)
-
     folder = os.path.dirname(db_path)
     if folder:
         os.makedirs(folder, exist_ok=True)
-
     return db_path
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(get_db_path())
+    conn = sqlite3.connect(get_db_path(), timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 10000;")
     return conn
+
+
+def _get_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+    return {row["name"] for row in rows}
+
+
+def _add_missing_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    columns: dict[str, str],
+) -> None:
+    existing_columns = _get_columns(conn, table_name)
+    for column_name, column_definition in columns.items():
+        if column_name not in existing_columns:
+            conn.execute(
+                f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_definition};"
+            )
 
 
 def init_db() -> None:
@@ -33,7 +51,6 @@ def init_db() -> None:
                 name TEXT NOT NULL UNIQUE
             );
         """)
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,7 +63,6 @@ def init_db() -> None:
                 FOREIGN KEY (role_id) REFERENCES roles (id)
             );
         """)
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS categories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,7 +70,6 @@ def init_db() -> None:
                 description TEXT NOT NULL DEFAULT ''
             );
         """)
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS topics (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,7 +82,6 @@ def init_db() -> None:
                 FOREIGN KEY (author_id) REFERENCES users (id)
             );
         """)
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,7 +94,6 @@ def init_db() -> None:
                 FOREIGN KEY (author_id) REFERENCES users (id)
             );
         """)
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS moderation_actions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,7 +106,6 @@ def init_db() -> None:
                 FOREIGN KEY (moderator_id) REFERENCES users (id)
             );
         """)
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS appeals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,18 +116,130 @@ def init_db() -> None:
                 FOREIGN KEY (user_id) REFERENCES users (id)
             );
         """)
-
-        default_roles = [
-            ("student",),
-            ("teacher",),
-            ("moderator",),
-            ("admin",),
-        ]
         cursor.executemany(
             "INSERT OR IGNORE INTO roles (name) VALUES (?);",
-            default_roles,
+            [("student",), ("teacher",), ("moderator",), ("admin",)],
         )
 
+        user_columns_before = _get_columns(conn, "users")
+        _add_missing_columns(conn, "users", {
+            "full_name": "TEXT",
+            "group_name": "TEXT",
+            "position": "TEXT",
+            "institute": "TEXT",
+            "irnitu_url": "TEXT",
+            "display_name": "TEXT",
+            "description": "TEXT NOT NULL DEFAULT ''",
+            "avatar": "TEXT",
+            "is_verified": "INTEGER NOT NULL DEFAULT 0",
+            "ban_until": "TEXT",
+        })
+        if "is_verified" not in user_columns_before:
+            conn.execute("UPDATE users SET is_verified = 1;")
+
+        _add_missing_columns(conn, "categories", {
+            "is_system": "INTEGER NOT NULL DEFAULT 0",
+        })
+        _add_missing_columns(conn, "topics", {
+            "is_deleted": "INTEGER NOT NULL DEFAULT 0",
+            "is_hidden": "INTEGER NOT NULL DEFAULT 0",
+            "needs_review": "INTEGER NOT NULL DEFAULT 0",
+            "updated_at": "TEXT",
+        })
+        conn.execute("""
+            UPDATE topics SET updated_at = created_at
+            WHERE updated_at IS NULL OR updated_at = '';
+        """)
+        _add_missing_columns(conn, "posts", {
+            "is_deleted": "INTEGER NOT NULL DEFAULT 0",
+            "needs_review": "INTEGER NOT NULL DEFAULT 0",
+            "updated_at": "TEXT",
+        })
+        conn.execute("""
+            UPDATE posts SET updated_at = created_at
+            WHERE updated_at IS NULL OR updated_at = '';
+        """)
+        _add_missing_columns(conn, "appeals", {
+            "ban_action_id": "INTEGER",
+            "reviewer_id": "INTEGER",
+            "review_reason": "TEXT NOT NULL DEFAULT ''",
+            "reviewed_at": "TEXT",
+        })
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS profile_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                request_type TEXT NOT NULL,
+                profile_type TEXT NOT NULL DEFAULT 'student',
+                full_name TEXT NOT NULL,
+                group_name TEXT,
+                position TEXT,
+                institute TEXT NOT NULL,
+                irnitu_url TEXT,
+                display_name TEXT,
+                description TEXT NOT NULL DEFAULT '',
+                avatar TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reviewer_id INTEGER,
+                review_reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                reviewed_at TEXT,
+                FOREIGN KEY (user_id) REFERENCES users (id),
+                FOREIGN KEY (reviewer_id) REFERENCES users (id)
+            );
+        """)
+
+        # Backfill legacy rows only when the profile_type column is first added.
+        profile_request_columns_before = _get_columns(conn, "profile_requests")
+        if "profile_type" not in profile_request_columns_before:
+            _add_missing_columns(conn, "profile_requests", {
+                "profile_type": "TEXT NOT NULL DEFAULT 'student'",
+            })
+            conn.execute("""
+                UPDATE profile_requests
+                SET profile_type = CASE
+                    WHEN group_name IS NOT NULL AND trim(group_name) != '' THEN 'student'
+                    WHEN position IS NOT NULL AND trim(position) != '' THEN 'teacher'
+                    ELSE 'student'
+                END;
+            """)
+
+        cursor.execute("""
+            INSERT OR IGNORE INTO categories (title, description, is_system)
+            VALUES ('Архив', 'Темы из удалённых категорий', 1);
+        """)
+        cursor.execute("UPDATE categories SET is_system = 1 WHERE title = 'Архив';")
+
+        # Seed starter categories only if no ordinary categories exist yet.
+        ordinary_categories = conn.execute(
+            "SELECT COUNT(*) FROM categories WHERE is_system = 0"
+        ).fetchone()[0]
+        if ordinary_categories == 0:
+            cursor.executemany("""
+                INSERT OR IGNORE INTO categories (title, description, is_system)
+                VALUES (?, ?, 0);
+            """, [
+                ("Общие вопросы", "Обсуждения и вопросы, не подходящие к другим разделам."),
+                ("Учебный процесс", "Вопросы об обучении, расписании, заданиях и экзаменах."),
+                ("Институты и кафедры", "Обсуждения институтов, кафедр и учебных направлений."),
+                ("Студенческая жизнь", "Вопросы о мероприятиях, общежитиях и жизни университета."),
+            ])
+
+        for sql in [
+            "CREATE INDEX IF NOT EXISTS idx_profile_requests_status ON profile_requests (status, created_at);",
+            "CREATE INDEX IF NOT EXISTS idx_profile_requests_user ON profile_requests (user_id, created_at);",
+            "CREATE INDEX IF NOT EXISTS idx_topics_category ON topics (category_id, created_at);",
+            "CREATE INDEX IF NOT EXISTS idx_posts_topic ON posts (topic_id, created_at);",
+            "CREATE INDEX IF NOT EXISTS idx_posts_review ON posts (needs_review, is_hidden, is_deleted);",
+            "CREATE INDEX IF NOT EXISTS idx_topics_review ON topics (needs_review, is_hidden, is_deleted);",
+            "CREATE INDEX IF NOT EXISTS idx_appeals_ban_action ON appeals (ban_action_id);",
+        ]:
+            cursor.execute(sql)
+
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()

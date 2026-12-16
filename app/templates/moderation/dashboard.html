@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Панель модерации</title>
+</head>
+<body>
+    <h1>Панель модерации</h1>
+    <p>Вы вошли как {{ moderator.username }} ({{ moderator.role_name }}).</p>
+    <p><a href="/">На главную</a> | <a href="/logout">Выйти</a></p>
+
+    <h2>Заявки на регистрацию</h2>
+    {% if profile_requests %}
+        {% for item in profile_requests %}
+            <section style="border: 1px solid #aaa; padding: 12px; margin: 12px 0;">
+                <h3>Заявка №{{ item.id }} — {{ item.username }}</h3>
+                <p><strong>Тип профиля:</strong>
+                    {% if item.role_name == 'student' %}Студент{% else %}Преподаватель{% endif %}
+                </p>
+                <p><strong>ФИО:</strong> {{ item.full_name }}</p>
+                {% if item.role_name == 'student' %}
+                    <p><strong>Группа:</strong> {{ item.group_name }}</p>
+                {% else %}
+                    <p><strong>Должность:</strong> {{ item.position }}</p>
+                    <p><strong>Страница ИрНИТУ:</strong>
+                        {% if item.irnitu_url %}<a href="{{ item.irnitu_url }}" target="_blank" rel="noopener">Открыть ссылку</a>{% else %}Не указана{% endif %}
+                    </p>
+                {% endif %}
+                <p><strong>Институт:</strong> {{ item.institute }}</p>
+                <p><strong>Дата подачи:</strong> {{ item.created_at }}</p>
+
+                <form method="post" action="/moderation/profiles/{{ item.id }}/approve" style="display: inline;">
+                    <button type="submit">Одобрить</button>
+                </form>
+
+                <form method="post" action="/moderation/profiles/{{ item.id }}/reject" style="margin-top: 10px;">
+                    <label for="reason-{{ item.id }}">Причина отклонения:</label><br>
+                    <textarea id="reason-{{ item.id }}" name="reason" rows="2" required></textarea><br>
+                    <button type="submit">Отклонить</button>
+                </form>
+            </section>
+        {% endfor %}
+    {% else %}
+        <p>Нет заявок, ожидающих проверки.</p>
+    {% endif %}
+</body>
+</html>
