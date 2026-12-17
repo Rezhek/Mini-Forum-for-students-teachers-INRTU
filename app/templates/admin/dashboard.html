@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Панель модерации{% endblock %}
+
+{% block content %}
+<h1>Панель модерации</h1>
+
+<h2>Публикации на проверке ({{ queue.topics|length + queue.posts|length }})</h2>
+{% for kind in ['topics', 'posts'] %}
+    {% for item in queue[kind] %}
+        <section class="panel">
+            <h3>{{ 'Тема' if kind == 'topics' else 'Сообщение' }} №{{ item.id }} — {{ item.title }}</h3>
+            <p class="muted">{{ item.username }} · {{ item.review_reason }}</p>
+            <p class="post-content">{{ item.content }}</p>
+            {% if item.pending_edit %}
+                <strong>{{ 'Новый заголовок' if kind == 'topics' else 'Новый текст' }}</strong>
+                <p class="post-content">{{ item.pending_edit }}</p>
+            {% endif %}
+            <form method="post" action="/moderation/review/{{ kind }}/{{ item.id }}?dashboard=1">
+                <label>Комментарий к решению (необязательно)
+                    <input name="reason" maxlength="500">
+                </label>
+                <button name="approve" value="true">Одобрить</button>
+                <button name="approve" value="false" class="danger">Отклонить</button>
+            </form>
+        </section>
+    {% endfor %}
+{% endfor %}
+{% if not queue.topics and not queue.posts %}
+    <p>Нет публикаций на проверке.</p>
+{% endif %}
+
+    <h2>Регистрация и изменения профиля ({{ queue.profiles|length }})</h2>
+    {% if queue.profiles %}
+        {% for item in queue.profiles %}
+            <section class="panel">
+                <h3>Заявка №{{ item.id }} — {{ item.username }}</h3>
+                {% if item.request_type == 'edit' %}
+                    <p>Изменения профиля · было → станет</p>
+                    {% for key, label in [('full_name','ФИО'), ('institute','Институт'),
+                        ('group_name','Группа'), ('position','Должность'),
+                        ('display_name','Никнейм')] %}
+                        {% if item['old_' ~ key] != item[key] %}
+                            <p><strong>{{ label }}</strong> · {{ item['old_' ~ key] or '—' }} → {{ item[key] or '—' }}</p>
+                        {% endif %}
+                    {% endfor %}
+                {% else %}
+                <p><strong>Тип профиля:</strong>
+                    {% if item.profile_type == 'student' %}Студент{% else %}Преподаватель{% endif %}
+                </p>
+                <p><strong>ФИО:</strong> {{ item.full_name }}</p>
+                {% if item.profile_type == 'student' %}
+                    <p><strong>Группа:</strong> {{ item.group_name }}</p>
+                {% else %}
+                    <p><strong>Должность:</strong> {{ item.position }}</p>
+                    <p><strong>Страница ИрНИТУ:</strong>
+                        {% if item.irnitu_url %}<a href="{{ item.irnitu_url }}" target="_blank" rel="noopener">Открыть ссылку</a>{% else %}Не указана{% endif %}
+                    </p>
+                {% endif %}
+                <p><strong>Институт:</strong> {{ item.institute }}</p>
+                {% endif %}
+                <p><strong>Дата подачи:</strong> {{ item.created_at }}</p>
+
+                {% if item.user_id == user.id %}
+                <p>Вашу заявку должен проверить другой администратор.</p>
+                {% else %}
+                <form method="post" action="/moderation/profiles/{{ item.id }}/approve">
+                    <button type="submit">Одобрить</button>
+                </form>
+
+                <form method="post" action="/moderation/profiles/{{ item.id }}/reject">
+                    <label for="reason-{{ item.id }}">Причина отклонения:</label><br>
+                    <textarea id="reason-{{ item.id }}" name="reason" rows="2" required></textarea><br>
+                    <button type="submit" class="danger">Отклонить</button>
+                </form>
+                {% endif %}
+            </section>
+        {% endfor %}
+    {% else %}
+        <p>Нет заявок, ожидающих проверки.</p>
+    {% endif %}
+<h2 id="users">Пользователи</h2>
+{% for person in accounts if person.role != 'admin' %}
+    <details class="panel">
+        <summary>{{ person.username }} · {{ 'Студент' if person.role == 'student' else 'Преподаватель' }}
+            {% if person.mute_until %} · Мут до {{ person.mute_until }} UTC{% endif %}
+        </summary>
+        {% if person.mute_until %}
+            <p>Причина — {{ person.mute_reason }}</p>
+            <form method="post" action="/admin/users/{{ person.id }}/unmute?dashboard=1">
+                <button>Снять мут</button>
+            </form>
+        {% else %}
+            <form method="post" action="/admin/users/{{ person.id }}/mute?dashboard=1">
+                <label>Срок мута
+                    <select name="hours">
+                        <option value="1">1 час</option>
+                        <option value="6">6 часов</option>
+                        <option value="24">1 день</option>
+                        <option value="72">3 дня</option>
+                        <option value="168">7 дней</option>
+                    </select>
+                </label>
+                <label>Причина<input name="reason" required maxlength="500"></label>
+                <button class="danger">Выдать мут</button>
+            </form>
+        {% endif %}
+    </details>
+{% else %}
+    <p>Пользователей пока нет.</p>
+{% endfor %}
+{% endblock %}

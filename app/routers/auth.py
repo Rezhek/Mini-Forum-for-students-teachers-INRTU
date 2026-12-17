@@ -1,14 +1,14 @@
+import re
 import sqlite3
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Form, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app.config import config
-from app.database import get_connection
+from app.database import database, get_connection, profile_exists
 from app.services.permissions import (
-    COOKIE_NAME,
+    COOKIE_NAME, digest, start_session,
     get_current_user,
     hash_password,
     verify_password,
@@ -68,7 +68,50 @@ def register(
     position: str = Form(""),
     irnitu_url: str = Form(""),
 ):
+    return submit_registration(request, role, full_name, institute, group_name, position,
+                               irnitu_url, username, password)
+
+
+@router.get("/register/retry", response_class=HTMLResponse)
+def retry_page(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    with database() as db:
+        previous = rejected_registration(db, user)
+    if not previous:
+        return RedirectResponse("/", status_code=303)
+    return templates.TemplateResponse(
+        request=request, name="register.html",
+        context=_register_context(request, user=user, **dict(previous)),
+    )
+
+
+def rejected_registration(db, user):
+    if user["is_verified"] or user["role_name"] not in ("student", "teacher"):
+        return None
+    last = db.execute("""SELECT profile_type AS role, full_name, institute, group_name,
+                        position, irnitu_url, status, review_reason
+                        FROM profile_requests WHERE user_id=? AND request_type='registration'
+                        ORDER BY id DESC LIMIT 1""", (user["id"],)).fetchone()
+    return last if last and last["status"] == "rejected" else None
+
+
+@router.post("/register/retry", response_class=HTMLResponse)
+def retry_registration(request: Request, role: str = Form(...), full_name: str = Form(...),
+                       institute: str = Form(...), group_name: str = Form(""),
+                       position: str = Form(""), irnitu_url: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    return submit_registration(request, role, full_name, institute, group_name, position,
+                               irnitu_url, user=user)
+
+
+def submit_registration(request, role, full_name, institute, group_name, position,
+                        irnitu_url, username="", password="", user=None):
     values = {
+        "user": user,
         "username": username.strip(),
         "role": role,
         "full_name": full_name.strip(),
@@ -81,7 +124,7 @@ def register(
 
     if role not in ("student", "teacher"):
         return _registration_error(request, "Выберите корректную роль.", values)
-    if len(clean_username) < 3 or len(password) < 4:
+    if not user and (len(clean_username) < 3 or len(password) < 4):
         return _registration_error(
             request,
             "Логин должен быть не короче 3 символов, а пароль — не короче 4.",
@@ -94,8 +137,7 @@ def register(
     if role == "teacher":
         if not values["position"] or not values["irnitu_url"]:
             return _registration_error(request, "Укажите должность и ссылку на сайт ИрНИТУ.", values)
-        parsed_url = urlparse(values["irnitu_url"])
-        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        if not re.fullmatch(r"https?://\w[\w.-]*(:\d+)?([/?#][^\s\\]*)?", values["irnitu_url"], re.I):
             return _registration_error(
                 request,
                 "Введите корректную ссылку, начинающуюся с http:// или https://.",
@@ -104,46 +146,13 @@ def register(
 
     conn = get_connection()
     try:
-        if role == "student":
-            duplicate_sql = """
-                SELECT 1 FROM users
-                WHERE lower(trim(coalesce(full_name, ''))) = lower(?)
-                  AND lower(trim(coalesce(group_name, ''))) = lower(?)
-                  AND lower(trim(coalesce(institute, ''))) = lower(?)
-                UNION ALL
-                SELECT 1 FROM profile_requests
-                WHERE request_type = 'registration' AND status = 'pending'
-                  AND profile_type = 'student'
-                  AND lower(trim(coalesce(full_name, ''))) = lower(?)
-                  AND lower(trim(coalesce(group_name, ''))) = lower(?)
-                  AND lower(trim(coalesce(institute, ''))) = lower(?)
-                LIMIT 1
-            """
-            duplicate_values = (
-                values["full_name"], values["group_name"], values["institute"],
-                values["full_name"], values["group_name"], values["institute"],
-            )
-        else:
-            duplicate_sql = """
-                SELECT 1 FROM users
-                WHERE lower(trim(coalesce(full_name, ''))) = lower(?)
-                  AND lower(trim(coalesce(position, ''))) = lower(?)
-                  AND lower(trim(coalesce(institute, ''))) = lower(?)
-                UNION ALL
-                SELECT 1 FROM profile_requests
-                WHERE request_type = 'registration' AND status = 'pending'
-                  AND profile_type = 'teacher'
-                  AND lower(trim(coalesce(full_name, ''))) = lower(?)
-                  AND lower(trim(coalesce(position, ''))) = lower(?)
-                  AND lower(trim(coalesce(institute, ''))) = lower(?)
-                LIMIT 1
-            """
-            duplicate_values = (
-                values["full_name"], values["position"], values["institute"],
-                values["full_name"], values["position"], values["institute"],
-            )
+        conn.execute("BEGIN IMMEDIATE")
+        # Проверяем последнюю заявку внутри транзакции, чтобы не отправить две сразу.
+        if user and not rejected_registration(conn, user):
+            return RedirectResponse("/", status_code=303)
 
-        if conn.execute(duplicate_sql, duplicate_values).fetchone():
+        duplicate = profile_exists(conn, role, values)
+        if duplicate:
             return _registration_error(
                 request,
                 "Профиль с такими данными уже существует или ожидает проверки. Проверьте ФИО, группу/должность и институт.",
@@ -159,11 +168,15 @@ def register(
                 500,
             )
 
-        cursor = conn.execute(
-            "INSERT INTO users (username, password_hash, role_id) VALUES (?, ?, ?)",
-            (clean_username, hash_password(password), role_row["id"]),
-        )
-        user_id = cursor.lastrowid
+        if user:
+            user_id = user["id"]
+            conn.execute("UPDATE users SET role_id=? WHERE id=?", (role_row["id"], user_id))
+        else:
+            cursor = conn.execute(
+                "INSERT INTO users (username, password_hash, role_id) VALUES (?, ?, ?)",
+                (clean_username, hash_password(password), role_row["id"]),
+            )
+            user_id = cursor.lastrowid
 
         conn.execute(
             """
@@ -202,7 +215,8 @@ def register(
         conn.close()
 
     response = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
-    response.set_cookie(key=COOKIE_NAME, value=str(user_id), httponly=True, samesite="lax")
+    if not user:
+        start_session(response, user_id)
     return response
 
 
@@ -230,7 +244,7 @@ def login(
     try:
         user_row = conn.execute(
             """
-            SELECT id, username, password_hash, is_banned, ban_reason
+            SELECT id, username, password_hash
             FROM users WHERE username = ?
             """,
             (clean_username,),
@@ -251,27 +265,21 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
 
-    if user_row["is_banned"]:
-        reason = user_row["ban_reason"] or "причина не указана"
-        return templates.TemplateResponse(
-            request=request,
-            name="login.html",
-            context={
-                "request": request,
-                "app_name": config.APP_NAME,
-                "error": f"Аккаунт заблокирован: {reason}",
-                "username": clean_username,
-            },
-            status_code=status.HTTP_403_FORBIDDEN,
-        )
-
-    response = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
-    response.set_cookie(key=COOKIE_NAME, value=str(user_row["id"]), httponly=True, samesite="lax")
+    # Заблокированным нужен доступ к своей апелляции.
+    if "$" not in user_row["password_hash"]:
+        with database(True) as db:
+            db.execute("UPDATE users SET password_hash=? WHERE id=?",
+                       (hash_password(password), user_row["id"]))
+    response = RedirectResponse(url="/", status_code=303)
+    start_session(response, user_row["id"])
     return response
 
 
 @router.get("/logout")
-def logout():
-    response = RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+def logout(request: Request):
+    with database(True) as db:
+        db.execute("DELETE FROM sessions WHERE token_hash=?",
+                   (digest(request.cookies.get(COOKIE_NAME, "")),))
+    response = RedirectResponse(url="/login", status_code=303)
     response.delete_cookie(key=COOKIE_NAME)
     return response

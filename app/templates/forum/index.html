@@ -1,49 +1,35 @@
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{{ request.app.title }} — Форум</title>
-    <style>
-        body{font-family:Arial,sans-serif;max-width:1000px;margin:35px auto;padding:0 18px;color:#20242a;background:#f5f6f8}
-        a{color:#2457a6;text-decoration:none}a:hover{text-decoration:underline}
-        header,.panel,.category{background:white;border:1px solid #e1e5eb;border-radius:10px;padding:18px;margin-bottom:14px}
-        header{display:flex;justify-content:space-between;gap:15px;flex-wrap:wrap;align-items:center}
-        .muted{color:#687386}.category h2{margin:0 0 8px}.count{float:right;color:#687386}
-        .actions a{margin-left:12px}
-    </style>
-</head>
-<body>
-<header>
-    <div><h1>{{ request.app.title }}</h1><div class="muted">Форум студентов и преподавателей ИрНИТУ</div></div>
-    <nav class="actions">
-        {% if user %}
-            Вы вошли как <b>{{ user.display_name or user.full_name or user.username }}</b>
-            {% if user.role_name in ['admin','moderator'] %}<a href="/moderation">Модерация</a>{% endif %}
-            <a href="/logout">Выйти</a>
-        {% else %}
-            <a href="/login">Войти</a><a href="/register">Регистрация</a>
-        {% endif %}
-    </nav>
-</header>
+{% extends "base.html" %}
 
-<div class="panel">
-    <h2>Категории форума</h2>
-    <p class="muted">Выберите раздел, чтобы посмотреть обсуждения.</p>
-</div>
+{% block content %}
+<h1>Категории форума</h1>
+<p class="muted">Обсуждения студентов и преподавателей ИрНИТУ</p>
 
-{% for category in categories %}
-<section class="category">
-    <span class="count">Тем: {{ category.topic_count }}</span>
-    <h2><a href="/categories/{{ category.id }}">{{ category.title }}</a></h2>
-    <div class="muted">{{ category.description or 'Обсуждения в этом разделе.' }}</div>
-</section>
-{% else %}
-<section class="panel">Пока нет категорий форума.</section>
-{% endfor %}
-
-{% if user and not user.is_verified and user.role_name not in ['admin','moderator'] %}
-<div class="panel">Ваш профиль ещё ожидает подтверждения. Читать форум можно, но создавать темы и сообщения пока нельзя.</div>
+{% if user and not user.is_verified and user.role_name != 'admin' %}
+    {% if registration and registration.status == 'rejected' %}
+        <section class="panel">
+            <h2>Заявка на регистрацию отклонена</h2>
+            <p>Причина отказа — {{ registration.review_reason }}</p>
+            <a href="/register/retry">Исправить и отправить заявку повторно</a>
+        </section>
+    {% else %}
+        <p class="panel">Ваш профиль ожидает подтверждения. Пока можно читать форум, но нельзя создавать темы и отвечать.</p>
+    {% endif %}
 {% endif %}
-</body>
-</html>
+
+<div class="categories">
+    {% for category in categories %}
+        <a class="category" href="/categories/{{ category.id }}">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M2 5h8l2 2h10v13H2z M2 10h20"/>
+            </svg>
+            <div>
+                <h2>{{ category.title }}</h2>
+                {% if category.description %}<p>{{ category.description }}</p>{% endif %}
+            </div>
+            <span class="count">Тем: <b>{{ category.topic_count }}</b></span>
+        </a>
+    {% else %}
+        <p>Пока нет категорий форума.</p>
+    {% endfor %}
+</div>
+{% endblock %}

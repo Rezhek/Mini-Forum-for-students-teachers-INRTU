@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Главная{% endblock %} — {{ request.app.title }}</title>
+    <script>
+        const page = document.documentElement;
+        try {
+            page.dataset.theme = localStorage.getItem("theme") || "light";
+        } catch {
+            page.dataset.theme = "light";
+        }
+
+        function toggleTheme() {
+            page.dataset.theme = page.dataset.theme === "dark" ? "light" : "dark";
+            try {
+                localStorage.setItem("theme", page.dataset.theme);
+            } catch {
+                // Без доступа к хранилищу тема меняется только на текущей странице.
+            }
+        }
+    </script>
+    <link rel="stylesheet" href="/static/forum.css">
+</head>
+<body>
+<header>
+    <nav class="wrap" aria-label="Основное меню">
+        <a class="brand" href="/">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <path d="M3 4h18v13H10l-6 4v-4H3z M7 9h10 M7 13h6"/>
+            </svg>
+            {{ request.app.title }}
+        </a>
+        <div class="menu">
+            {% set account = user %}
+            {% if account %}
+                <a href="/profile"><strong>{{ account.display_name or account.username }}</strong> · Профиль</a>
+                {% if account.role_name == 'admin' %}
+                    <a href="/moderation">Модерация</a>
+                {% endif %}
+                <a href="/logout">Выйти</a>
+            {% else %}
+                <a href="/login">Войти</a>
+                <a href="/register">Регистрация</a>
+            {% endif %}
+            <button type="button" class="theme" onclick="toggleTheme()">
+                <span class="to-dark">☾ Тёмная тема</span>
+                <span class="to-light">☀ Светлая тема</span>
+            </button>
+        </div>
+    </nav>
+</header>
+<main class="wrap">
+    {% if user and user.mute_until %}
+        <p class="panel">Мут до {{ user.mute_until }} UTC. Причина — {{ user.mute_reason }}.
+            Можно читать форум и удалять свои публикации.</p>
+    {% endif %}
+    {% if request.query_params.get("pending") == "1" %}
+        <p class="panel" role="status">Публикация отправлена на проверку. Она появится после одобрения администратором.</p>
+    {% endif %}
+    {% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,65 +1,57 @@
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="UTF-8">
-    <title>Регистрация — {{ app_name }}</title>
-</head>
-<body>
-    <h1>{{ app_name }}</h1>
-    <h2>Регистрация</h2>
+{% extends "base.html" %}
+{% block title %}{{ "Повторная заявка" if user else "Регистрация" }}{% endblock %}
 
+{% block content %}
+<section class="panel auth">
+    <h1>{{ "Повторная заявка" if user else "Регистрация" }}</h1>
+    {% if review_reason %}<p>Причина отказа — {{ review_reason }}</p>{% endif %}
     {% if error %}
-        <p style="color: red;">{{ error }}</p>
+        <p class="error">{{ error }}</p>
     {% endif %}
-
-    <form method="post" action="/register">
+    <form method="post" action="{{ '/register/retry' if user else '/register' }}">
         <div>
-            <label for="role">Кто вы:</label><br>
+            <label for="role">Кто вы:</label>
             <select id="role" name="role" required>
                 <option value="student" {% if role == 'student' %}selected{% endif %}>Студент</option>
                 <option value="teacher" {% if role == 'teacher' %}selected{% endif %}>Преподаватель</option>
             </select>
         </div>
-        <br>
         <div>
-            <label for="full_name">ФИО:</label><br>
+            <label for="full_name">ФИО:</label>
             <input id="full_name" type="text" name="full_name" value="{{ full_name or '' }}" required>
         </div>
-        <br>
         <div id="student-fields">
-            <label for="group_name">Учебная группа:</label><br>
+            <label for="group_name">Учебная группа:</label>
             <input id="group_name" type="text" name="group_name" value="{{ group_name or '' }}">
         </div>
         <div id="teacher-fields">
-            <label for="position">Должность:</label><br>
+            <label for="position">Должность:</label>
             <input id="position" type="text" name="position" value="{{ position or '' }}">
-            <br><br>
-            <label for="irnitu_url">Ссылка на страницу на сайте ИрНИТУ:</label><br>
+            <label for="irnitu_url">Ссылка на страницу на сайте ИрНИТУ:</label>
             <input id="irnitu_url" type="url" name="irnitu_url" value="{{ irnitu_url or '' }}" placeholder="https://www.istu.edu/">
         </div>
-        <br>
         <div>
-            <label for="institute">Институт:</label><br>
+            <label for="institute">Институт:</label>
             <input id="institute" type="text" name="institute" value="{{ institute or '' }}" required>
         </div>
-        <br>
-        <div>
-            <label for="username">Логин:</label><br>
-            <input id="username" type="text" name="username" value="{{ username or '' }}" minlength="3" required>
-        </div>
-        <br>
-        <div>
-            <label for="password">Пароль:</label><br>
-            <input id="password" type="password" name="password" minlength="4" required>
-        </div>
-        <br>
-        <button type="submit">Зарегистрироваться</button>
+        {% if user %}
+            <button type="submit">Отправить повторно</button>
+        {% else %}
+            <div>
+                <label for="username">Логин:</label>
+                <input id="username" type="text" name="username" value="{{ username or '' }}" minlength="3" required>
+            </div>
+            <div>
+                <label for="password">Пароль:</label>
+                <input id="password" type="password" name="password" minlength="4" required>
+            </div>
+            <button type="submit">Зарегистрироваться</button>
+        {% endif %}
     </form>
-
-    <p>После регистрации вы сможете просматривать форум. Для публикации сообщений профиль должен пройти проверку модератором или администратором.</p>
+    {% if not user %}
+    <p>После регистрации вы сможете просматривать форум. Для публикации сообщений профиль должен пройти проверку администратором.</p>
     <p><a href="/login">Уже есть аккаунт? Войти</a></p>
-    <p><a href="/">На главную</a></p>
-
+    {% endif %}
     <script>
         const roleSelect = document.getElementById('role');
         const studentFields = document.getElementById('student-fields');
@@ -67,18 +59,19 @@
         const groupInput = document.getElementById('group_name');
         const positionInput = document.getElementById('position');
         const urlInput = document.getElementById('irnitu_url');
-
         function updateRoleFields() {
             const isStudent = roleSelect.value === 'student';
             studentFields.hidden = !isStudent;
             teacherFields.hidden = isStudent;
+            groupInput.disabled = !isStudent;
+            positionInput.disabled = isStudent;
+            urlInput.disabled = isStudent;
             groupInput.required = isStudent;
             positionInput.required = !isStudent;
             urlInput.required = !isStudent;
         }
-
         roleSelect.addEventListener('change', updateRoleFields);
         updateRoleFields();
     </script>
-</body>
-</html>
+</section>
+{% endblock %}

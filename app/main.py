@@ -1,15 +1,15 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from app.config import config
 from app.database import init_db
-from app.routers import auth, bootstrap, forum, moderation
-from app.services.permissions import get_current_user
+from app.routers import admin, auth, forum, profile
 
 app = FastAPI(title=config.APP_NAME)
+app.mount("/static", StaticFiles(directory="app/static"), name="static")
 app.include_router(auth.router)
-app.include_router(moderation.router)
-app.include_router(bootstrap.router)
+app.include_router(admin.router)
+app.include_router(profile.router)
 app.include_router(forum.router)
 
 

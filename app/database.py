@@ -14,8 +14,17 @@ def get_db_path() -> str:
     return db_path
 
 
+class Connection(sqlite3.Connection):
+    # При выходе из with SQLite завершает транзакцию, затем закрываем соединение.
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(get_db_path(), timeout=10)
+    conn = sqlite3.connect(get_db_path(), timeout=10, factory=Connection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 10000;")
@@ -44,6 +53,9 @@ def init_db() -> None:
     conn = get_connection()
     try:
         cursor = conn.cursor()
+        first_start = not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='categories'"
+        ).fetchone()
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS roles (
@@ -57,8 +69,6 @@ def init_db() -> None:
                 username TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
                 role_id INTEGER NOT NULL,
-                is_banned INTEGER NOT NULL DEFAULT 0,
-                ban_reason TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (role_id) REFERENCES roles (id)
             );
@@ -94,33 +104,20 @@ def init_db() -> None:
                 FOREIGN KEY (author_id) REFERENCES users (id)
             );
         """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS moderation_actions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                moderator_id INTEGER NOT NULL,
-                target_type TEXT NOT NULL,
-                target_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                reason TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (moderator_id) REFERENCES users (id)
-            );
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS appeals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                message TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (user_id) REFERENCES users (id)
-            );
-        """)
         cursor.executemany(
             "INSERT OR IGNORE INTO roles (name) VALUES (?);",
-            [("student",), ("teacher",), ("moderator",), ("admin",)],
+            [("student",), ("teacher",), ("admin",)],
         )
 
+        cursor.execute("""CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id),
+            expires TEXT NOT NULL)""")
+        for table in ("topics", "posts"):
+            _add_missing_columns(conn, table, {"review_reason": "TEXT DEFAULT ''", "pending_edit": "TEXT"})
+
+        # В старой базе убираем только незанятую роль.
+        conn.execute("""DELETE FROM roles WHERE name='moderator'
+                     AND NOT EXISTS (SELECT 1 FROM users WHERE role_id=roles.id)""")
         user_columns_before = _get_columns(conn, "users")
         _add_missing_columns(conn, "users", {
             "full_name": "TEXT",
@@ -129,16 +126,15 @@ def init_db() -> None:
             "institute": "TEXT",
             "irnitu_url": "TEXT",
             "display_name": "TEXT",
-            "description": "TEXT NOT NULL DEFAULT ''",
-            "avatar": "TEXT",
             "is_verified": "INTEGER NOT NULL DEFAULT 0",
-            "ban_until": "TEXT",
+            "mute_until": "TEXT",
+            "mute_reason": "TEXT",
         })
         if "is_verified" not in user_columns_before:
             conn.execute("UPDATE users SET is_verified = 1;")
 
         _add_missing_columns(conn, "categories", {
-            "is_system": "INTEGER NOT NULL DEFAULT 0",
+            "is_deleted": "INTEGER NOT NULL DEFAULT 0",
         })
         _add_missing_columns(conn, "topics", {
             "is_deleted": "INTEGER NOT NULL DEFAULT 0",
@@ -159,13 +155,6 @@ def init_db() -> None:
             UPDATE posts SET updated_at = created_at
             WHERE updated_at IS NULL OR updated_at = '';
         """)
-        _add_missing_columns(conn, "appeals", {
-            "ban_action_id": "INTEGER",
-            "reviewer_id": "INTEGER",
-            "review_reason": "TEXT NOT NULL DEFAULT ''",
-            "reviewed_at": "TEXT",
-        })
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS profile_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,8 +167,6 @@ def init_db() -> None:
                 institute TEXT NOT NULL,
                 irnitu_url TEXT,
                 display_name TEXT,
-                description TEXT NOT NULL DEFAULT '',
-                avatar TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 reviewer_id INTEGER,
                 review_reason TEXT NOT NULL DEFAULT '',
@@ -205,25 +192,19 @@ def init_db() -> None:
                 END;
             """)
 
-        cursor.execute("""
-            INSERT OR IGNORE INTO categories (title, description, is_system)
-            VALUES ('Архив', 'Темы из удалённых категорий', 1);
-        """)
-        cursor.execute("UPDATE categories SET is_system = 1 WHERE title = 'Архив';")
-
-        # Seed starter categories only if no ordinary categories exist yet.
-        ordinary_categories = conn.execute(
-            "SELECT COUNT(*) FROM categories WHERE is_system = 0"
-        ).fetchone()[0]
-        if ordinary_categories == 0:
-            cursor.executemany("""
-                INSERT OR IGNORE INTO categories (title, description, is_system)
-                VALUES (?, ?, 0);
-            """, [
-                ("Общие вопросы", "Обсуждения и вопросы, не подходящие к другим разделам."),
-                ("Учебный процесс", "Вопросы об обучении, расписании, заданиях и экзаменах."),
-                ("Институты и кафедры", "Обсуждения институтов, кафедр и учебных направлений."),
-                ("Студенческая жизнь", "Вопросы о мероприятиях, общежитиях и жизни университета."),
+        # Скрываем пустой системный архив старой версии, не удаляя данные.
+        if "is_system" in _get_columns(conn, "categories"):
+            conn.execute("""UPDATE categories SET is_deleted=1, is_system=0
+                         WHERE is_system=1 AND title='Архив'
+                         AND NOT EXISTS (SELECT 1 FROM topics WHERE category_id=categories.id)""")
+        if first_start:
+            cursor.executemany("INSERT INTO categories (title, description) VALUES (?, ?)", [
+                ("Объявления", "Новости и важные объявления."),
+                ("Вопросы преподавателям", "Вопросы по предметам и заданиям."),
+                ("Расписание и сессия", "Занятия, зачёты и экзамены."),
+                ("Студенческая жизнь", "Мероприятия и жизнь университета."),
+                ("Учебный процесс", "Обсуждение учёбы."),
+                ("Прочее", "Другие вопросы."),
             ])
 
         for sql in [
@@ -233,7 +214,6 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_posts_topic ON posts (topic_id, created_at);",
             "CREATE INDEX IF NOT EXISTS idx_posts_review ON posts (needs_review, is_hidden, is_deleted);",
             "CREATE INDEX IF NOT EXISTS idx_topics_review ON topics (needs_review, is_hidden, is_deleted);",
-            "CREATE INDEX IF NOT EXISTS idx_appeals_ban_action ON appeals (ban_action_id);",
         ]:
             cursor.execute(sql)
 
@@ -243,3 +223,33 @@ def init_db() -> None:
         raise
     finally:
         conn.close()
+
+
+def database(write=False):
+    conn = get_connection()
+    if write:
+        conn.execute("BEGIN IMMEDIATE")
+    return conn
+
+
+def profile_exists(db, profile_type, values, exclude_id=0):
+    # Сравниваем и подтверждённые анкеты, и заявки, ожидающие решения.
+    db.create_function("lower", 1, str.casefold)
+    field = "group_name" if profile_type == "student" else "position"
+    return db.execute(f"""
+        SELECT 1 FROM (
+            SELECT full_name, institute, {field} FROM users WHERE id != ?
+            UNION ALL
+            SELECT full_name, institute, {field} FROM profile_requests
+            WHERE status='pending' AND profile_type=? AND user_id != ?
+        )
+        WHERE lower(trim(coalesce(full_name, ''))) = lower(?)
+          AND lower(trim(coalesce(institute, ''))) = lower(?)
+          AND lower(trim(coalesce({field}, ''))) = lower(?)
+        LIMIT 1
+    """, (exclude_id, profile_type, exclude_id, values["full_name"],
+          values["institute"], values[field])).fetchone() is not None
+
+
+def rows(db, sql, args=()):
+    return [dict(row) for row in db.execute(sql, args)]

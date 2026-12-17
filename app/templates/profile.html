@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Мой профиль{% endblock %}
+
+{% block content %}
+<section class="panel auth">
+    <h1>Мой профиль</h1>
+    <p class="muted">{{ current.username }} · {{ 'Аккаунт подтверждён' if user.is_verified else 'Аккаунт не подтверждён' }}</p>
+    {% set is_admin = user.role_name == 'admin' %}
+    {% if is_admin %}
+        {% if request.query_params.get('saved') == '1' %}
+            <p role="status">Изменения сохранены.</p>
+        {% endif %}
+    {% elif not user.is_verified %}
+        <a href="/">Проверить статус регистрации на главной</a>
+    {% elif latest and latest.status == 'pending' %}
+        <p role="status">Заявка на проверке. До одобрения действуют прежние данные.</p>
+    {% elif latest and latest.request_type == 'edit' and latest.status == 'rejected' %}
+        <p class="error">Изменения отклонены. {{ latest.review_reason }}</p>
+    {% endif %}
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    {% if user.is_verified or is_admin %}
+        {% set editable = is_admin or not (latest and latest.status == 'pending') %}
+        <form method="post" action="/profile">
+            <label>ФИО<input name="full_name" value="{{ form.full_name or '' }}" required {% if not editable %}readonly{% endif %}></label>
+            <label>Институт<input name="institute" value="{{ form.institute or '' }}" required {% if not editable %}readonly{% endif %}></label>
+            {% if current.position %}
+                <label>Должность<input name="position" value="{{ form.position }}" required {% if not editable %}readonly{% endif %}></label>
+                <p>Страница преподавателя · {{ current.irnitu_url or '—' }}</p>
+            {% else %}
+                <label>Учебная группа<input name="group_name" value="{{ form.group_name or '' }}" required {% if not editable %}readonly{% endif %}></label>
+            {% endif %}
+            <label>Никнейм<input name="display_name" value="{{ form.display_name or current.username }}" maxlength="50" required {% if not editable %}readonly{% endif %}></label>
+            {% if is_admin %}
+                <button type="submit">Сохранить изменения</button>
+            {% elif editable %}
+                <p class="muted">Изменения появятся после одобрения администратором. Подтверждение аккаунта сохранится.</p>
+                <button type="submit">Отправить на проверку</button>
+            {% endif %}
+        </form>
+    {% endif %}
+</section>
+{% endblock %}
