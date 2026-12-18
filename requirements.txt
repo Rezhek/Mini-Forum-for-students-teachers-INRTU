@@ -4,3 +4,4 @@ jinja2
 python-multipart
 requests
 pytest
+SQLAlchemy>=2.0.44,<2.1

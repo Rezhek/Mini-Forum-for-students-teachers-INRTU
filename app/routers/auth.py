@@ -1,11 +1,13 @@
 import re
-import sqlite3
 
 from fastapi import APIRouter, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import templates
 from app.database import database, empty_forum, profile_exists
+from app.models import LoginSession, ProfileRequest, Role, User
 from app.services.permissions import (
     COOKIE_NAME,
     digest,
@@ -64,17 +66,17 @@ def create_first_admin(
             )
         if password != password_confirm:
             raise HTTPException(400, "Пароли не совпадают.")
-        owner_id = db.execute(
-            """
-            INSERT INTO users
-            (username, full_name, password_hash, role_id, is_verified,
-                is_owner)
-            SELECT ?, ?, ?, id, 1, 1 FROM roles WHERE name='admin'
-            """,
-            (username, full_name, hash_password(password)),
-        ).lastrowid
+        owner = User(
+            username=username,
+            full_name=full_name,
+            password_hash=hash_password(password),
+            role=db.scalar(select(Role).filter_by(name="admin")),
+            is_verified=1,
+            is_owner=1,
+        )
+        db.add(owner)
     response = RedirectResponse("/", status_code=303)
-    start_session(response, owner_id)
+    start_session(response, owner.id)
     return response
 
 
@@ -164,15 +166,25 @@ def retry_page(request: Request):
 def rejected_registration(db, user):
     if user["is_verified"] or user["role_name"] not in ("student", "teacher"):
         return None
-    last = db.execute(
-        """
-        SELECT profile_type AS role, full_name, institute, group_name,
-        position, irnitu_url, status, review_reason
-        FROM profile_requests WHERE user_id=? AND request_type='registration'
-        ORDER BY id DESC LIMIT 1
-        """,
-        (user["id"],),
-    ).fetchone()
+    last = (
+        db.execute(
+            select(
+                ProfileRequest.profile_type.label("role"),
+                ProfileRequest.full_name,
+                ProfileRequest.institute,
+                ProfileRequest.group_name,
+                ProfileRequest.position,
+                ProfileRequest.irnitu_url,
+                ProfileRequest.status,
+                ProfileRequest.review_reason,
+            )
+            .filter_by(user_id=user["id"], request_type="registration")
+            .order_by(ProfileRequest.id.desc())
+            .limit(1)
+        )
+        .mappings()
+        .first()
+    )
     return last if last and last["status"] == "rejected" else None
 
 
@@ -275,9 +287,7 @@ def submit_registration(
                     values,
                 )
 
-            role_row = db.execute(
-                "SELECT id FROM roles WHERE name = ?", (role,)
-            ).fetchone()
+            role_row = db.scalar(select(Role).filter_by(name=role))
             if role_row is None:
                 return _registration_error(
                     request,
@@ -287,43 +297,37 @@ def submit_registration(
                 )
 
             if user:
-                user_id = user["id"]
-                db.execute(
-                    "UPDATE users SET role_id=? WHERE id=?",
-                    (role_row["id"], user_id),
-                )
+                account = db.get(User, user["id"])
             else:
-                cursor = db.execute(
-                    "INSERT INTO users (username, password_hash, "
-                    "role_id) VALUES (?, ?, ?)",
-                    (clean_username, hash_password(password), role_row["id"]),
+                account = User(
+                    username=clean_username,
+                    password_hash=hash_password(password),
                 )
-                user_id = cursor.lastrowid
-
-            db.execute(
-                """
-                INSERT INTO profile_requests (
-                    user_id, request_type, profile_type, full_name,
-                    group_name, position, institute, irnitu_url, status
-                ) VALUES (?, 'registration', ?, ?, ?, ?, ?, ?, 'pending')
-                """,
-                (
-                    user_id,
-                    role,
-                    values["full_name"],
-                    values["group_name"] if role == "student" else None,
-                    values["position"] if role == "teacher" else None,
-                    values["institute"],
-                    values["irnitu_url"] if role == "teacher" else None,
-                ),
+                db.add(account)
+            account.role = role_row
+            db.add(
+                ProfileRequest(
+                    user=account,
+                    request_type="registration",
+                    profile_type=role,
+                    full_name=values["full_name"],
+                    institute=values["institute"],
+                    group_name=values["group_name"]
+                    if role == "student"
+                    else None,
+                    position=values["position"] if role == "teacher" else None,
+                    irnitu_url=values["irnitu_url"]
+                    if role == "teacher"
+                    else None,
+                )
             )
-    except sqlite3.IntegrityError:
+    except IntegrityError:
         return _registration_error(
             request,
             "Пользователь с таким логином уже существует.",
             values,
         )
-    except sqlite3.OperationalError:
+    except OperationalError:
         return _registration_error(
             request,
             "Ошибка базы данных при создании заявки.",
@@ -333,7 +337,7 @@ def submit_registration(
 
     response = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
     if not user:
-        start_session(response, user_id)
+        start_session(response, account.id)
     return response
 
 
@@ -358,17 +362,9 @@ def login(
     clean_username = username.strip()
 
     with database() as db:
-        user_row = db.execute(
-            """
-            SELECT id, username, password_hash
-            FROM users WHERE username = ?
-            """,
-            (clean_username,),
-        ).fetchone()
+        account = db.scalar(select(User).filter_by(username=clean_username))
 
-    if user_row is None or not verify_password(
-        password, user_row["password_hash"]
-    ):
+    if account is None or not verify_password(password, account.password_hash):
         return templates.TemplateResponse(
             request=request,
             name="login.html",
@@ -380,23 +376,20 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
 
-    if "$" not in user_row["password_hash"]:
+    if "$" not in account.password_hash:
         with database(True) as db:
-            db.execute(
-                "UPDATE users SET password_hash=? WHERE id=?",
-                (hash_password(password), user_row["id"]),
-            )
+            db.get(User, account.id).password_hash = hash_password(password)
     response = RedirectResponse(url="/", status_code=303)
-    start_session(response, user_row["id"])
+    start_session(response, account.id)
     return response
 
 
 @router.get("/logout")
 def logout(request: Request):
     with database(True) as db:
+        token = digest(request.cookies.get(COOKIE_NAME, ""))
         db.execute(
-            "DELETE FROM sessions WHERE token_hash=?",
-            (digest(request.cookies.get(COOKIE_NAME, "")),),
+            delete(LoginSession).where(LoginSession.token_hash == token)
         )
     response = RedirectResponse(url="/login", status_code=303)
     response.delete_cookie(key=COOKIE_NAME)

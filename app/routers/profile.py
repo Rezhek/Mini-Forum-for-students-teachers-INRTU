@@ -1,8 +1,10 @@
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
+from sqlalchemy import case, delete, func, or_, select, update
 
 from app.config import templates
-from app.database import database, profile_exists, rows
+from app.database import database, profile_exists
+from app.models import LoginSession, Post, ProfileRequest, Role, Topic, User
 from app.services.permissions import (
     COOKIE_NAME,
     digest,
@@ -23,54 +25,78 @@ def profile(request: Request):
         return profile_page(request, user, db)
 
 
+def profile_data(account):
+    return dict(
+        username=account.username,
+        display_name=account.display_name,
+        full_name=account.full_name,
+        institute=account.institute,
+        group_name=account.group_name,
+        position=account.position,
+        irnitu_url=account.irnitu_url,
+        is_verified=account.is_verified,
+    )
+
+
 def profile_page(
     request, user, db, error=None, form=None, password_error=None
 ):
-    args = (user["id"],)
-    current = dict(
+    uid = user["id"]
+    current = profile_data(db.get(User, uid))
+    topics = (
         db.execute(
-            """
-            SELECT username, display_name, full_name,
-            institute, group_name, position, irnitu_url, is_verified
-            FROM users WHERE id=?
-            """,
-            args,
-        ).fetchone()
+            select(Topic.id, Topic.title, Topic.needs_review, Topic.is_hidden)
+            .where(Topic.author_id == uid, Topic.is_deleted == 0)
+            .order_by(Topic.id.desc())
+        )
+        .mappings()
+        .all()
     )
-    topics = rows(
-        db,
-        """
-        SELECT id, title, needs_review, is_hidden FROM topics
-        WHERE author_id=? AND is_deleted=0 ORDER BY id DESC
-        """,
-        args,
+    # Объединяем последние отказы по темам и сообщениям.
+    topic_errors = select(
+        Topic.title,
+        case((Topic.is_deleted == 1, "Тема"), else_="Правка заголовка").label(
+            "kind"
+        ),
+        Topic.review_reason,
+        Topic.updated_at,
+    ).where(
+        Topic.author_id == uid,
+        Topic.needs_review == 0,
+        Topic.review_reason != "",
     )
-    # После проверки review_reason содержит только комментарий при отказе.
-    rejections = rows(
-        db,
-        """
-        SELECT title, CASE WHEN is_deleted THEN 'Тема'
-            ELSE 'Правка заголовка' END AS kind,
-        review_reason, updated_at FROM topics
-        WHERE author_id=? AND needs_review=0 AND review_reason!=''
-        UNION ALL
-        SELECT t.title, CASE WHEN p.is_deleted THEN 'Сообщение'
-            ELSE 'Правка сообщения' END,
-        p.review_reason, p.updated_at FROM posts p JOIN topics t
-            ON t.id=p.topic_id
-        WHERE p.author_id=? AND p.needs_review=0 AND p.review_reason!=''
-            AND t.is_deleted=0
-        ORDER BY updated_at DESC LIMIT 5
-        """,
-        (user["id"], user["id"]),
+    post_errors = (
+        select(
+            Topic.title,
+            case(
+                (Post.is_deleted == 1, "Сообщение"), else_="Правка сообщения"
+            ),
+            Post.review_reason,
+            Post.updated_at,
+        )
+        .select_from(Post)
+        .join(Post.topic)
+        .where(
+            Post.author_id == uid,
+            Post.needs_review == 0,
+            Post.review_reason != "",
+            Topic.is_deleted == 0,
+        )
     )
-    latest = db.execute(
-        """
-        SELECT request_type, status, review_reason
-        FROM profile_requests WHERE user_id=? ORDER BY id DESC LIMIT 1
-        """,
-        args,
-    ).fetchone()
+    errors = topic_errors.union_all(post_errors).subquery()
+    rejections = (
+        db.execute(
+            select(errors).order_by(errors.c.updated_at.desc()).limit(5)
+        )
+        .mappings()
+        .all()
+    )
+    latest = db.scalar(
+        select(ProfileRequest)
+        .filter_by(user_id=uid)
+        .order_by(ProfileRequest.id.desc())
+        .limit(1)
+    )
     return templates.TemplateResponse(
         request=request,
         name="profile.html",
@@ -100,22 +126,13 @@ def edit_profile(
     user = require_verified_user(get_current_user(request))
     browser = "text/html" in request.headers.get("accept", "")
     with database(True) as db:
-        current = db.execute(
-            """
-            SELECT username, display_name, full_name,
-            institute, group_name, position, irnitu_url FROM users WHERE id=?
-            """,
-            (user["id"],),
-        ).fetchone()
+        account = db.get(User, user["id"])
+        current = profile_data(account)
         is_admin = user["role_name"] == "admin"
-        if (
-            not is_admin
-            and db.execute(
-                "SELECT 1 FROM profile_requests WHERE "
-                "user_id=? AND status='pending'",
-                (user["id"],),
-            ).fetchone()
-        ):
+        pending = select(ProfileRequest).filter_by(
+            user_id=account.id, status="pending"
+        )
+        if not is_admin and db.scalar(pending):
             if browser:
                 return RedirectResponse("/profile", status_code=303)
             raise HTTPException(409, "Уже есть заявка на проверке")
@@ -123,7 +140,6 @@ def edit_profile(
         teacher = bool(current["position"])
         profile_type = "teacher" if teacher else "student"
         field = "position" if teacher else "group_name"
-        current = dict(current)
         current["display_name"] = (
             current["display_name"] or current["username"]
         )
@@ -156,45 +172,39 @@ def edit_profile(
                 return profile_page(request, user, db, error, values)
             raise HTTPException(400, error)
 
-        values.update(user_id=user["id"], profile_type=profile_type)
         if is_admin:
-            db.execute(
-                """
-                UPDATE users SET display_name=:display_name,
-                    full_name=:full_name,
-                institute=:institute, group_name=:group_name,
-                    position=:position
-                WHERE id=:user_id
-                """,
-                values,
-            )
+            for name in (
+                "display_name",
+                "full_name",
+                "institute",
+                "group_name",
+                "position",
+            ):
+                setattr(account, name, values[name])
             # Старая заявка не должна перезаписать новые данные.
-            db.execute(
-                """
-                UPDATE profile_requests SET status='cancelled',
-                    reviewed_at=CURRENT_TIMESTAMP
-                WHERE user_id=? AND request_type='edit' AND status='pending'
-                """,
-                (user["id"],),
-            )
+            for old in db.scalars(pending.filter_by(request_type="edit")):
+                old.status = "cancelled"
+                old.reviewed_at = func.current_timestamp()
             if browser:
                 return RedirectResponse("/profile?saved=1", status_code=303)
             return {"saved": True}
 
-        cursor = db.execute(
-            """
-            INSERT INTO profile_requests(user_id, request_type, profile_type,
-                full_name,
-            group_name, position, institute, irnitu_url, display_name)
-            VALUES(:user_id, 'edit', :profile_type, :full_name, :group_name,
-                :position,
-            :institute, :irnitu_url, :display_name)
-            """,
-            values,
+        application = ProfileRequest(
+            user=account,
+            request_type="edit",
+            profile_type=profile_type,
+            full_name=values["full_name"],
+            display_name=values["display_name"],
+            group_name=values["group_name"],
+            position=values["position"],
+            institute=values["institute"],
+            irnitu_url=values["irnitu_url"],
         )
+        db.add(application)
+        db.flush()
         if browser:
             return RedirectResponse("/profile", status_code=303)
-        return {"request_id": cursor.lastrowid}
+        return {"request_id": application.id}
 
 
 @router.post("/profile/password")
@@ -206,9 +216,7 @@ def change_password(
 ):
     user = require_account(get_current_user(request))
     with database() as db:
-        stored = db.execute(
-            "SELECT password_hash FROM users WHERE id=?", (user["id"],)
-        ).fetchone()[0]
+        stored = db.get(User, user["id"]).password_hash
 
     error = None
     if not verify_password(current_password, stored):
@@ -227,14 +235,16 @@ def change_password(
 
     new_hash = hash_password(new_password)
     with database(True) as db:
-        if not db.execute(
-            "UPDATE users SET password_hash=? WHERE id=? AND password_hash=?",
-            (new_hash, user["id"], stored),
-        ).rowcount:
+        account = db.get(User, user["id"])
+        if not account or account.password_hash != stored:
             raise HTTPException(409, "Пароль уже изменён. Войдите заново.")
+        account.password_hash = new_hash
+        token = digest(request.cookies[COOKIE_NAME])
         db.execute(
-            "DELETE FROM sessions WHERE user_id=? AND token_hash<>?",
-            (user["id"], digest(request.cookies[COOKIE_NAME])),
+            delete(LoginSession).where(
+                LoginSession.user_id == account.id,
+                LoginSession.token_hash != token,
+            )
         )
     return RedirectResponse(
         "/profile?password_changed=1#password", status_code=303
@@ -245,18 +255,26 @@ def change_password(
 def author_profile(request: Request, user_id: int):
     user = require_verified_user(get_current_user(request))
     with database() as db:
-        author = db.execute(
-            """
-            SELECT COALESCE(NULLIF(u.display_name, ''), u.username)
-                AS nickname,
-            r.name AS role, u.is_verified, u.full_name, u.institute,
-                u.group_name, u.position
-            FROM users u JOIN roles r ON r.id=u.role_id
-            WHERE u.id=? AND u.id>0
-                AND (u.is_verified=1 OR r.name='admin' OR ?)
-            """,
-            (user_id, user["role_name"] == "admin"),
-        ).fetchone()
+        query = (
+            select(
+                func.coalesce(
+                    func.nullif(User.display_name, ""), User.username
+                ).label("nickname"),
+                Role.name.label("role"),
+                User.is_verified,
+                User.full_name,
+                User.institute,
+                User.group_name,
+                User.position,
+            )
+            .join(User.role)
+            .where(User.id == user_id, User.id > 0)
+        )
+        if user["role_name"] != "admin":
+            query = query.where(
+                or_(User.is_verified == 1, Role.name == "admin")
+            )
+        author = db.execute(query).mappings().first()
         if not author:
             raise HTTPException(404, "Профиль не найден.")
     return templates.TemplateResponse(
@@ -271,33 +289,37 @@ def delete_profile(request: Request, password: str = Form(...)):
     user = require_account(get_current_user(request))
     if user["is_owner"]:
         raise HTTPException(403, "Профиль владельца защищён от удаления.")
-    args = (user["id"],)
+    uid = user["id"]
     with database(True) as db:
-        account = db.execute(
-            "SELECT password_hash FROM users WHERE id=?", args
-        ).fetchone()
-        if not account or not verify_password(
-            password, account["password_hash"]
-        ):
+        account = db.get(User, uid)
+        if not account or not verify_password(password, account.password_hash):
             raise HTTPException(400, "Неверный пароль. Профиль не удалён.")
-
-        # Передаём публикации общему автору, чтобы сохранить обсуждения.
-        db.execute("""
-            INSERT OR IGNORE INTO users(id, username, password_hash, role_id,
-                display_name)
-            SELECT -1, '', '!', id, 'Удалённый профиль' FROM roles
-            WHERE name='student'
-        """)
-        db.execute("UPDATE topics SET author_id=-1 WHERE author_id=?", args)
-        db.execute("UPDATE posts SET author_id=-1 WHERE author_id=?", args)
-        db.execute("DELETE FROM sessions WHERE user_id=?", args)
-        db.execute("DELETE FROM profile_requests WHERE user_id=?", args)
+        # Сначала создаём общего автора, затем меняем ссылки на него.
+        if not db.get(User, -1):
+            db.add(
+                User(
+                    id=-1,
+                    username="",
+                    password_hash="!",
+                    display_name="Удалённый профиль",
+                    role=db.scalar(select(Role).filter_by(name="student")),
+                )
+            )
+            db.flush()
+        for model in (Topic, Post):
+            db.execute(
+                update(model)
+                .where(model.author_id == uid)
+                .values(author_id=-1)
+            )
+        db.execute(delete(LoginSession).where(LoginSession.user_id == uid))
+        db.execute(delete(ProfileRequest).where(ProfileRequest.user_id == uid))
         db.execute(
-            "UPDATE profile_requests SET reviewer_id=NULL WHERE reviewer_id=?",
-            args,
+            update(ProfileRequest)
+            .where(ProfileRequest.reviewer_id == uid)
+            .values(reviewer_id=None)
         )
-
-        db.execute("DELETE FROM users WHERE id=?", args)
+        db.delete(account)
 
     response = RedirectResponse("/", status_code=303)
     response.delete_cookie(COOKIE_NAME)

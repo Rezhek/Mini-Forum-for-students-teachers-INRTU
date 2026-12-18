@@ -2,8 +2,37 @@ import re
 
 import requests
 from fastapi import HTTPException
+from sqlalchemy import func, select
 
 from app.config import config
+from app.models import Post, Topic
+
+
+def connection_timed_out(error):
+    if isinstance(error, requests.ConnectTimeout):
+        return True
+    # requests может назвать тайм-аут TLS-рукопожатия ошибкой чтения.
+    cause = error
+    while cause.__cause__ or cause.__context__:
+        cause = cause.__cause__ or cause.__context__
+    return isinstance(cause, TimeoutError) and (
+        "handshake operation timed out" in str(cause)
+    )
+
+
+def request_check(text):
+    return requests.post(
+        "https://videocensor.ru/api/v1/analyze/text",
+        headers={"X-API-Key": config.VIDEOCENSOR_API_KEY},
+        json={
+            "text": text,
+            "language": "ru",
+            "preset": "standard",
+            "categories": ["profanity", "insults"],
+        },
+        timeout=(5, 25),
+        allow_redirects=False,
+    )
 
 
 def check_text(text):
@@ -16,25 +45,32 @@ def check_text(text):
         return text, "Ключ API не задан"
 
     try:
-        response = requests.post(
-            "https://videocensor.ru/api/v1/analyze/text",
-            headers={"X-API-Key": config.VIDEOCENSOR_API_KEY},
-            json={
-                "text": text,
-                "language": "ru",
-                "preset": "standard",
-                "categories": ["profanity", "insults"],
-            },
-            timeout=(5, 15),
-            allow_redirects=False,
-        )
+        try:
+            response = request_check(text)
+        except requests.Timeout as error:
+            # Повторяем только если текст ещё не ушёл на сервер.
+            if not connection_timed_out(error):
+                raise
+            response = request_check(text)
         if response.status_code in (402, 429):
             return text, "Достигнут лимит VideoCensor"
         if response.status_code != 200:
             return text, f"Ошибка VideoCensor ({response.status_code})"
-        result = response.json()
+    except requests.Timeout as error:
+        if connection_timed_out(error):
+            return text, "Не удалось установить соединение с VideoCensor"
+        return text, "Истекло время ожидания ответа VideoCensor"
+    except requests.exceptions.SSLError:
+        return text, "Ошибка защищённого соединения с VideoCensor (SSL)"
+    except requests.ConnectionError:
+        return text, "Ошибка соединения с VideoCensor"
     except (requests.RequestException, ValueError):
         return text, "Ошибка запроса к VideoCensor"
+
+    try:
+        result = response.json()
+    except ValueError:
+        return text, "VideoCensor вернул некорректный JSON"
 
     count = result.get("flaggedCount") if isinstance(result, dict) else None
     if type(count) is not int or count < 0:
@@ -68,22 +104,21 @@ def check_topic(title, content):
 
 def check_frequency(db, user_id, content):
     # Тему без стартового сообщения учитываем по заголовку.
-    recent = db.execute(
-        """
-        SELECT content FROM posts WHERE author_id=?
-            AND created_at >= datetime('now', '-1 minute')
-        UNION ALL
-        SELECT title FROM topics t WHERE t.author_id=?
-            AND t.created_at >= datetime('now', '-1 minute')
-            AND NOT EXISTS (
-                SELECT 1 FROM posts p
-                WHERE p.topic_id=t.id AND p.is_first_post=1
-            )
-        """,
-        (user_id, user_id),
-    ).fetchall()
+    cutoff = func.datetime("now", "-1 minute")
+    messages = select(Post.content).where(
+        Post.author_id == user_id, Post.created_at >= cutoff
+    )
+    has_intro = (
+        select(Post.id)
+        .where(Post.topic_id == Topic.id, Post.is_first_post == 1)
+        .exists()
+    )
+    titles = select(Topic.title).where(
+        Topic.author_id == user_id, Topic.created_at >= cutoff, ~has_intro
+    )
+    recent = db.scalars(messages.union_all(titles).limit(5)).all()
     if len(recent) >= 5:
         raise HTTPException(429, "Слишком много сообщений. Подождите минуту.")
-    if any(row[0].casefold() == content.casefold() for row in recent):
+    if any(text.casefold() == content.casefold() for text in recent):
         return "Возможный спам: повтор сообщения"
     return ""

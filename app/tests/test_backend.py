@@ -1,8 +1,19 @@
 import pytest
 from fastapi import FastAPI, HTTPException, Request
+from sqlalchemy import func, inspect, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.config import config
 from app.database import database, init_db
+from app.models import (
+    Category,
+    LoginSession,
+    Post,
+    ProfileRequest,
+    Role,
+    Topic,
+    User,
+)
 from app.routers import admin as api
 from app.routers import auth, forum, profile
 from app.services import review
@@ -31,22 +42,23 @@ def users(tmp_path, monkeypatch):
     init_db()
     with database(True) as db:
         for name in ("admin", "student", "teacher"):
-            user_id = db.execute(
-                """
-                INSERT INTO users(username, password_hash, role_id,
-                    is_verified)
-                SELECT ?, ?, id, 1 FROM roles WHERE name=?
-                """,
-                (name, digest("pass"), name),
-            ).lastrowid
-            db.execute(
-                "INSERT INTO sessions VALUES(?,?,datetime('now','+1 day'))",
-                (digest(name), user_id),
+            account = User(
+                username=name,
+                password_hash=digest("pass"),
+                is_verified=1,
+                role=db.scalar(select(Role).filter_by(name=name)),
             )
-        db.execute(
-            "UPDATE users SET full_name='Студент', "
-            "institute='ИИТ', group_name='Г1' WHERE id=2"
-        )
+            if name == "student":
+                account.full_name = "Студент"
+                account.institute = "ИИТ"
+                account.group_name = "Г1"
+            db.add(
+                LoginSession(
+                    user=account,
+                    token_hash=digest(name),
+                    expires=func.datetime("now", "+1 day"),
+                )
+            )
     return client("admin"), client("student"), client("teacher")
 
 
@@ -75,9 +87,9 @@ def test_registration(users):
     )
     api.approve_profile(admin, 1)
     with database() as db:
-        assert db.execute(
-            "SELECT is_verified FROM users WHERE username='newuser'"
-        ).fetchone()[0]
+        assert db.scalar(
+            select(User.is_verified).filter_by(username="newuser")
+        )
 
 
 def test_profile(users):
@@ -133,15 +145,14 @@ def test_existing_topic_migration(users):
     forum.create_topic(admin, category, "Title", "Intro")
     forum.create_post(admin, 1, "Reply")
     with database(True) as db:
-        db.execute("ALTER TABLE posts DROP COLUMN is_first_post")
+        db.connection().exec_driver_sql(
+            "ALTER TABLE posts DROP COLUMN is_first_post"
+        )
     init_db()
     with database() as db:
-        assert [
-            row[0]
-            for row in db.execute(
-                "SELECT is_first_post FROM posts ORDER BY id"
-            )
-        ] == [1, 0]
+        assert db.scalars(
+            select(Post.is_first_post).order_by(Post.id)
+        ).all() == [1, 0]
 
 
 def test_topic(users):
@@ -171,9 +182,7 @@ def test_topic(users):
     with pytest.raises(HTTPException):
         forum.category_page(user, category)
     with database() as db:
-        assert db.execute(
-            "SELECT is_deleted FROM topics WHERE id=1"
-        ).fetchone()[0]
+        assert db.get(Topic, 1).is_deleted
     assert api.save_category(admin, "New", "", 0)["id"] == category
 
 
@@ -199,10 +208,7 @@ def test_mute(users):
     assert not get_current_user(user)["mute_until"]
     api.mute(admin, 2, "spam", 1)
     with database(True) as db:
-        db.execute(
-            "UPDATE users SET "
-            "mute_until=datetime('now','-1 minute') WHERE id=2"
-        )
+        db.get(User, 2).mute_until = func.datetime("now", "-1 minute")
     assert not get_current_user(user)["mute_until"]
     assert (
         forum.create_topic(user, category, "New", "New topic")["status"]
@@ -222,16 +228,18 @@ def test_permissions(users):
 
 
 @pytest.mark.parametrize(
-    "error",
+    "error, reason",
     [
-        review.requests.Timeout,
-        review.requests.ConnectionError,
-        review.requests.exceptions.SSLError,
-        ValueError,
-        review.requests.RequestException,
+        (review.requests.ConnectTimeout, "установить соединение"),
+        (review.requests.ReadTimeout, "время ожидания"),
+        (review.requests.Timeout, "время ожидания"),
+        (review.requests.ConnectionError, "Ошибка соединения"),
+        (review.requests.exceptions.SSLError, "SSL"),
+        (ValueError, "Ошибка запроса"),
+        (review.requests.RequestException, "Ошибка запроса"),
     ],
 )
-def test_filter(monkeypatch, error):
+def test_filter(monkeypatch, error, reason):
     monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
     monkeypatch.setattr(config, "VIDEOCENSOR_API_KEY", "test")
 
@@ -239,8 +247,63 @@ def test_filter(monkeypatch, error):
         raise error()
 
     monkeypatch.setattr(review.requests, "post", offline)
-    assert review.check_text("Текст")[1] == "Ошибка запроса к VideoCensor"
+    assert reason in review.check_text("Текст")[1]
     assert review.check_text("https://example.org " * 4)[1] == "Возможный спам"
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_tls_timeout(monkeypatch, failures):
+    monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
+    monkeypatch.setattr(config, "VIDEOCENSOR_API_KEY", "test")
+    attempts = []
+
+    def post(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) <= failures:
+            try:
+                raise TimeoutError("The handshake operation timed out")
+            except TimeoutError:
+                raise review.requests.ReadTimeout()
+        response = review.requests.Response()
+        response.status_code = 200
+        response._content = b'{"flaggedCount": 0}'
+        return response
+
+    monkeypatch.setattr(review.requests, "post", post)
+    text, reason = review.check_text("Текст")
+    assert len(attempts) == 2
+    assert text == "Текст"
+    if failures == 1:
+        assert not reason
+    else:
+        assert "установить соединение" in reason
+
+
+def test_no_retry_after_send(monkeypatch):
+    monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
+    monkeypatch.setattr(config, "VIDEOCENSOR_API_KEY", "test")
+    calls = []
+
+    def post(*args, **kwargs):
+        calls.append(1)
+        raise review.requests.ReadTimeout()
+
+    monkeypatch.setattr(review.requests, "post", post)
+    assert "время ожидания" in review.check_text("Текст")[1]
+    assert len(calls) == 1
+
+
+def test_invalid_video_response(monkeypatch):
+    monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
+    monkeypatch.setattr(config, "VIDEOCENSOR_API_KEY", "test")
+    response = review.requests.Response()
+    response.status_code = 200
+    response._content = b"<html>Unavailable</html>"
+    monkeypatch.setattr(review.requests, "post", lambda *a, **kw: response)
+    assert review.check_text("Текст") == (
+        "Текст",
+        "VideoCensor вернул некорректный JSON",
+    )
 
 
 def test_pending_edit(users):
@@ -251,12 +314,8 @@ def test_pending_edit(users):
     forum.edit_post(user, 1, "Change")
     api.review(admin, "posts", 1, False, "Причина")
     with database() as db:
-        assert (
-            db.execute(
-                "SELECT content FROM posts WHERE id=1 AND is_deleted=0"
-            ).fetchone()[0]
-            == "Hello"
-        )
+        post = db.get(Post, 1)
+        assert not post.is_deleted and post.content == "Hello"
     forum.edit_topic(user, 1, "New title")
     api.review(admin, "topics", 1, True)
     assert profile.profile(user).context["topics"][0]["title"] == "New title"
@@ -398,28 +457,19 @@ def test_auto_censor(users, monkeypatch):
     forum.create_post(user, 1, "Обычный ответ")
     with database() as db:
         assert (
-            db.execute(
-                "SELECT title FROM topics WHERE is_hidden=0"
-            ).fetchone()[0]
-            == "Тема ***"
+            db.scalar(select(Topic.title).filter_by(is_hidden=0)) == "Тема ***"
         )
-        assert [
-            r[0]
-            for r in db.execute(
-                "SELECT content FROM posts WHERE is_hidden=0 ORDER BY id"
-            )
-        ] == ["Текст ***", "Ответ ***", "Обычный ответ"]
+        visible = select(Post.content).filter_by(is_hidden=0).order_by(Post.id)
+        assert db.scalars(visible).all() == [
+            "Текст ***",
+            "Ответ ***",
+            "Обычный ответ",
+        ]
     forum.edit_topic(user, 1, "Правка мат")
     forum.edit_post(user, 2, "Правка ответа мат")
     with database() as db:
-        assert (
-            db.execute("SELECT title FROM topics").fetchone()[0]
-            == "Правка ***"
-        )
-        assert (
-            db.execute("SELECT content FROM posts WHERE id=2").fetchone()[0]
-            == "Правка ответа ***"
-        )
+        assert db.get(Topic, 1).title == "Правка ***"
+        assert db.get(Post, 2).content == "Правка ответа ***"
     assert (
         not api.pending_items()["topics"] and not api.pending_items()["posts"]
     )
@@ -491,12 +541,13 @@ def test_retry_registration(users):
     assert get_current_user(user)["role_name"] == "student"
     assert profile.profile(user).context["current"]["group_name"] == "Группа-2"
     with database() as db:
-        assert db.execute("SELECT count(*) FROM users").fetchone()[0] == 4
-        history = db.execute(
-            "SELECT status FROM profile_requests WHERE user_id=? ORDER BY id",
-            (user_id,),
-        ).fetchall()
-        assert [row[0] for row in history] == ["rejected", "approved"]
+        assert db.scalar(select(func.count(User.id))) == 4
+        history = (
+            select(ProfileRequest.status)
+            .filter_by(user_id=user_id)
+            .order_by(ProfileRequest.id)
+        )
+        assert db.scalars(history).all() == ["rejected", "approved"]
 
 
 def test_retry_teacher(users):
@@ -623,13 +674,8 @@ def test_duplicate_profile_changes(users):
 
 def test_simple_schema(users):
     with database() as db:
-        tables = {
-            row[0]
-            for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%'"
-            )
-        }
+        schema = inspect(db.connection())
+        tables = set(schema.get_table_names())
         assert tables == {
             "roles",
             "users",
@@ -639,16 +685,14 @@ def test_simple_schema(users):
             "posts",
             "profile_requests",
         }
-        assert {row[0] for row in db.execute("SELECT name FROM roles")} == {
+        assert set(db.scalars(select(Role.name))) == {
             "student",
             "teacher",
             "admin",
         }
-        assert not db.execute(
-            "SELECT 1 FROM categories WHERE title='Архив'"
-        ).fetchone()
+        assert not db.scalar(select(Category).filter_by(title="Архив"))
         assert "description" not in {
-            row[1] for row in db.execute("PRAGMA table_info(users)")
+            c["name"] for c in schema.get_columns("users")
         }
 
 
@@ -691,11 +735,14 @@ def test_admin_saves_own_profile(users):
 def test_admin_replaces_pending_edit(users):
     admin, student, teacher = users
     with database(True) as db:
-        db.execute("""
-            INSERT INTO profile_requests(user_id, request_type, full_name,
-                institute)
-            VALUES(1, 'edit', 'Старые данные', 'ИИТ')
-        """)
+        db.add(
+            ProfileRequest(
+                user_id=1,
+                request_type="edit",
+                full_name="Старые данные",
+                institute="ИИТ",
+            )
+        )
     admin.scope["headers"].append((b"accept", b"text/html"))
     assert "Сохранить изменения" in profile.profile(admin).body.decode()
     response = profile.edit_profile(
@@ -748,7 +795,7 @@ def test_closed_during_check(users, monkeypatch):
         forum.create_post(student, 1, "Reply")
     assert error.value.status_code == 403
     with database() as db:
-        assert db.execute("SELECT count(*) FROM posts").fetchone()[0] == 1
+        assert db.scalar(select(func.count(Post.id))) == 1
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -764,8 +811,8 @@ def test_unchanged_edits_skip_review(users, monkeypatch, enabled):
 
     monkeypatch.setattr(forum, "check_text", unexpected_check)
     with database(True) as db:
-        db.execute("UPDATE topics SET updated_at='2020-01-01' WHERE id=1")
-        db.execute("UPDATE posts SET updated_at='2020-01-01' WHERE id=1")
+        db.get(Topic, 1).updated_at = "2020-01-01"
+        db.get(Post, 1).updated_at = "2020-01-01"
     for title in ("Title", " Title "):
         assert (
             forum.edit_topic(student, 1, title).headers["location"]
@@ -776,12 +823,13 @@ def test_unchanged_edits_skip_review(users, monkeypatch, enabled):
         == "/topics/1?unchanged=1"
     )
     with database() as db:
-        for table in ("topics", "posts"):
-            row = db.execute(
-                "SELECT updated_at,needs_review,pending_edit "
-                f"FROM {table} WHERE id=1"
-            ).fetchone()
-            assert tuple(row) == ("2020-01-01", 0, None)
+        for model in (Topic, Post):
+            row = db.get(model, 1)
+            assert (row.updated_at, row.needs_review, row.pending_edit) == (
+                "2020-01-01",
+                0,
+                None,
+            )
 
 
 def test_unchanged_edit_keeps_pending_version(users, monkeypatch):
@@ -811,10 +859,12 @@ def test_edit_labels_only_for_published_changes(users, monkeypatch):
 
     with database(True) as db:
         db.execute(
-            "UPDATE posts SET created_at='2026-12-18 05:02:19', "
-            "updated_at='2026-12-18 05:02:25'"
+            update(Post).values(
+                created_at="2026-12-18 05:02:19",
+                updated_at="2026-12-18 05:02:25",
+            )
         )
-        db.execute("UPDATE topics SET created_at='2026-12-18 05:00:00'")
+        db.execute(update(Topic).values(created_at="2026-12-18 05:00:00"))
     assert "Изменено:" not in page() and "Изменена:" not in page()
     forum.edit_post(student, 2, "Привет всем")
     assert "Изменено:" not in page()
@@ -877,9 +927,9 @@ def test_dashboard_categories(users):
     result = api.save_category(admin, "Test section", "Info", 0)
     assert result.headers["location"] == "/moderation#categories"
     with database() as db:
-        category = db.execute(
-            "SELECT id FROM categories WHERE title='Test section'"
-        ).fetchone()[0]
+        category = db.scalar(
+            select(Category.id).filter_by(title="Test section")
+        )
     api.save_category(admin, "Renamed", "", category)
     link = f"/admin/categories/{category}/delete?dashboard=1"
     page = api.moderation_dashboard(admin).body.decode()
@@ -896,9 +946,12 @@ def test_password_change(users):
     admin, student, _ = users
     student.scope["headers"].append((b"accept", b"text/html"))
     with database(True) as db:
-        db.execute(
-            "INSERT INTO sessions VALUES(?,2,datetime('now','+1 day'))",
-            (digest("other"),),
+        db.add(
+            LoginSession(
+                token_hash=digest("other"),
+                user_id=2,
+                expires=func.datetime("now", "+1 day"),
+            )
         )
     for old, new, confirm in [
         ("wrong", "newpass", "newpass"),
@@ -927,10 +980,9 @@ def test_author_profile(users):
     api.review(admin, "topics", 1, True)
     forum.create_topic(student, category, "Hidden", "Another")
     with database(True) as db:
-        db.execute(
-            "UPDATE users SET full_name='Иванов Иван Иванович', "
-            "display_name='Public' WHERE id=2"
-        )
+        account = db.get(User, 2)
+        account.full_name = "Иванов Иван Иванович"
+        account.display_name = "Public"
     page = profile.author_profile(teacher, 2).body.decode()
     assert "Public" in page and "Г1" in page and "Published" not in page
     assert "ФИО — Иванов Иван Иванович" in page
@@ -947,7 +999,7 @@ def test_author_profile(users):
     assert forum.topic_page(teacher, 1).body.decode().count("/users/2") == 2
     assert "/users/2" not in forum.topic_page(client(""), 1).body.decode()
     with database(True) as db:
-        db.execute("UPDATE users SET is_verified=0 WHERE id=3")
+        db.get(User, 3).is_verified = 0
     for viewer, target, status in [
         (client(""), 2, 401),
         (teacher, 2, 403),
@@ -985,13 +1037,10 @@ def test_admin_skips_moderation(users, monkeypatch):
 def test_profile_names_and_moderation_links(users):
     admin, student, teacher = users
     with database(True) as db:
-        db.execute(
-            "UPDATE users SET full_name='ФИО администратора' WHERE id=1"
-        )
-        db.execute(
-            "UPDATE users SET full_name='Петров Пётр Петрович', "
-            "position='Доцент' WHERE id=3"
-        )
+        db.get(User, 1).full_name = "ФИО администратора"
+        account = db.get(User, 3)
+        account.full_name = "Петров Пётр Петрович"
+        account.position = "Доцент"
     assert (
         "ФИО администратора"
         not in profile.author_profile(student, 1).body.decode()
@@ -1025,9 +1074,7 @@ def test_registration_profile_for_admin(users):
         "",
     )
     with database() as db:
-        uid = db.execute(
-            "SELECT id FROM users WHERE username='newuser'"
-        ).fetchone()[0]
+        uid = db.scalar(select(User.id).filter_by(username="newuser"))
     assert (
         f'href="/users/{uid}">newuser</a>'
         in api.moderation_dashboard(admin).body.decode()
@@ -1072,16 +1119,20 @@ def test_delete_profile_keeps_posts(users):
     )
     assert auth.login(client(""), "student", "pass").status_code == 401
     with database() as db:
-        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert (
+            not db.connection()
+            .exec_driver_sql("PRAGMA foreign_key_check")
+            .all()
+        )
 
 
 def test_only_owner_assigns_admin(users):
     admin, student, owner = users
     with database(True) as db:
-        db.execute(
-            "UPDATE users SET username='Rezhek',is_owner=1,role_id=(SELECT "
-            "id FROM roles WHERE name='admin') WHERE id=3"
-        )
+        account = db.get(User, 3)
+        account.username = "Rezhek"
+        account.is_owner = 1
+        account.role = db.scalar(select(Role).filter_by(name="admin"))
     assert (
         "Назначить администратором"
         in api.moderation_dashboard(owner).body.decode()
@@ -1108,11 +1159,11 @@ def test_only_owner_assigns_admin(users):
     api.set_admin(owner, 2, False)
     assert get_current_user(student)["role_name"] == "student"
     with database(True) as db:
-        db.execute("UPDATE users SET position='Доцент' WHERE id=1")
+        db.get(User, 1).position = "Доцент"
     api.set_admin(owner, 1, False)
     assert get_current_user(admin)["role_name"] == "teacher"
     with database(True) as db:
-        db.execute("UPDATE users SET is_verified=0 WHERE id=2")
+        db.get(User, 2).is_verified = 0
     with pytest.raises(HTTPException):
         api.set_admin(owner, 2, True)
 
@@ -1147,10 +1198,12 @@ def test_review_after_topic_deletion(users, approve):
         api.review(admin, "posts", 2, approve)
     assert error.value.status_code == 404
     with database() as db:
-        row = db.execute(
-            "SELECT is_hidden,needs_review,is_deleted FROM posts WHERE id=2"
-        ).fetchone()
-        assert tuple(row) == (1, 1, 0)
+        post = db.get(Post, 2)
+        assert (post.is_hidden, post.needs_review, post.is_deleted) == (
+            1,
+            1,
+            0,
+        )
 
 
 def test_moderation_reason_only_for_rejection(users):
@@ -1218,7 +1271,7 @@ def test_setup_once(tmp_path, monkeypatch):
     with pytest.raises(HTTPException):
         auth.setup_page(request)
     with database() as db:
-        assert db.execute("SELECT count(*) FROM users").fetchone()[0] == 1
+        assert db.scalar(select(func.count(User.id))) == 1
 
 
 def test_rejection_comments(users):
@@ -1239,3 +1292,25 @@ def test_rejection_comments(users):
     )
     assert "Причина ответа" not in profile.profile(teacher).body.decode()
     assert "Published" in forum.topic_page(teacher, 1).body.decode()
+
+
+def test_orm_transaction_rollback(users):
+    with pytest.raises(IntegrityError):
+        with database(True) as db:
+            db.add(Category(title="Rollback"))
+            db.flush()
+            db.add(Post(topic_id=999, author_id=1, content="Missing topic"))
+    with database() as db:
+        assert db.scalar(select(Category).filter_by(title="Rollback")) is None
+        assert db.scalar(select(Post)) is None
+
+
+def test_orm_relationships(users):
+    admin, _, _ = users
+    category = api.save_category(admin, "ORM", "", 0)["id"]
+    forum.create_topic(admin, category, "Question", "Intro")
+    with database() as db:
+        post = db.get(Post, 1)
+        assert post.topic.category.title == "ORM"
+        assert post.author is post.topic.author
+        assert post.author.role.name == "admin"

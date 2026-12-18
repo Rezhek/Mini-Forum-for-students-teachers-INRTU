@@ -1,240 +1,117 @@
-import os
-import sqlite3
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path
+
+from sqlalchemy import URL, create_engine, event, func, inspect, select, update
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
 
 from app.config import config
+from app.models import Base, Category, Post, ProfileRequest, Role, User
 
 
-def get_db_path() -> str:
-    db_path = config.DATABASE_URL
-    if db_path.startswith("sqlite:///"):
-        db_path = db_path.replace("sqlite:///", "", 1)
-    folder = os.path.dirname(db_path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    return db_path
+@lru_cache(maxsize=1)
+def get_engine(url):
+    path = url.removeprefix("sqlite:///")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(
+        URL.create("sqlite", database=path),
+        connect_args={"timeout": 10},
+        poolclass=NullPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure(connection, _):
+        connection.execute("PRAGMA foreign_keys = ON")
+        # Встроенный lower в SQLite не учитывает регистр кириллицы.
+        connection.create_function("casefold", 1, str.casefold)
+
+    return engine
 
 
-class Connection(sqlite3.Connection):
-    # После завершения транзакции закрываем соединение.
-    def __exit__(self, *args):
-        try:
-            return super().__exit__(*args)
-        finally:
-            self.close()
-
-
-def database(write=False) -> sqlite3.Connection:
-    conn = sqlite3.connect(get_db_path(), timeout=10, factory=Connection)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA foreign_keys = ON")
+@contextmanager
+def database(write=False):
+    # Сессия закрывается и откатывает незавершённую запись при ошибке.
+    with Session(
+        get_engine(config.DATABASE_URL), expire_on_commit=False
+    ) as db:
         if write:
-            conn.execute("BEGIN IMMEDIATE")
-    except sqlite3.Error:
-        conn.close()
-        raise
-    return conn
+            # Сначала блокируем запись, затем проверяем условия.
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        yield db
+        if write:
+            db.commit()
 
 
-def init_db() -> None:
-    with database(True) as conn:
-        cursor = conn.cursor()
-        first_start = not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE "
-            "type='table' AND name='categories'"
-        ).fetchone()
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS roles (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE
-            );
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                role_id INTEGER NOT NULL,
-                full_name TEXT,
-                group_name TEXT,
-                position TEXT,
-                institute TEXT,
-                irnitu_url TEXT,
-                display_name TEXT,
-                is_verified INTEGER NOT NULL DEFAULT 0,
-                is_owner INTEGER NOT NULL DEFAULT 0,
-                mute_until TEXT,
-                mute_reason TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (role_id) REFERENCES roles (id)
-            );
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS categories (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL UNIQUE,
-                description TEXT NOT NULL DEFAULT '',
-                is_deleted INTEGER NOT NULL DEFAULT 0
-            );
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS topics (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                category_id INTEGER NOT NULL,
-                author_id INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                is_closed INTEGER NOT NULL DEFAULT 0,
-                is_hidden INTEGER NOT NULL DEFAULT 0,
-                is_deleted INTEGER NOT NULL DEFAULT 0,
-                needs_review INTEGER NOT NULL DEFAULT 0,
-                review_reason TEXT DEFAULT '',
-                pending_edit TEXT,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                edited_at TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (category_id) REFERENCES categories (id)
-                ON DELETE CASCADE,
-                FOREIGN KEY (author_id) REFERENCES users (id)
-            );
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS posts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic_id INTEGER NOT NULL,
-                author_id INTEGER NOT NULL,
-                content TEXT NOT NULL,
-                is_first_post INTEGER NOT NULL DEFAULT 0,
-                is_hidden INTEGER NOT NULL DEFAULT 0,
-                is_deleted INTEGER NOT NULL DEFAULT 0,
-                needs_review INTEGER NOT NULL DEFAULT 0,
-                review_reason TEXT DEFAULT '',
-                pending_edit TEXT,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                edited_at TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (topic_id) REFERENCES topics (id)
-                ON DELETE CASCADE,
-                FOREIGN KEY (author_id) REFERENCES users (id)
-            );
-        """)
-        # В старой базе каждая тема начиналась с обязательного сообщения.
-        if "is_first_post" not in {
-            row["name"] for row in conn.execute("PRAGMA table_info(posts)")
-        }:
-            conn.execute(
+def init_db():
+    with database(True) as db:
+        conn = db.connection()
+        first_start = not inspect(conn).has_table("categories")
+        Base.metadata.create_all(conn)
+        # create_all не добавляет столбцы в уже существующие таблицы.
+        columns = inspect(conn).get_columns("posts")
+        if not any(c["name"] == "is_first_post" for c in columns):
+            conn.exec_driver_sql(
                 "ALTER TABLE posts ADD COLUMN is_first_post "
                 "INTEGER NOT NULL DEFAULT 0"
             )
-            conn.execute("""
-                UPDATE posts SET is_first_post=1
-                WHERE id IN (SELECT MIN(id) FROM posts GROUP BY topic_id)
-            """)
-
-        cursor.executemany(
-            "INSERT OR IGNORE INTO roles (name) VALUES (?);",
-            [("student",), ("teacher",), ("admin",)],
-        )
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY, user_id INTEGER
-                REFERENCES users(id),
-                expires TEXT NOT NULL)
-        """)
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS profile_requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                request_type TEXT NOT NULL,
-                profile_type TEXT NOT NULL DEFAULT 'student',
-                full_name TEXT NOT NULL,
-                group_name TEXT,
-                position TEXT,
-                institute TEXT NOT NULL,
-                irnitu_url TEXT,
-                display_name TEXT,
-                status TEXT NOT NULL DEFAULT 'pending',
-                reviewer_id INTEGER,
-                review_reason TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                reviewed_at TEXT,
-                FOREIGN KEY (user_id) REFERENCES users (id),
-                FOREIGN KEY (reviewer_id) REFERENCES users (id)
-            );
-        """)
-
-        if first_start:
-            cursor.executemany(
-                "INSERT INTO categories (title, description) VALUES (?, ?)",
-                [
-                    ("Объявления", "Новости и важные объявления."),
-                    (
-                        "Вопросы преподавателям",
-                        "Вопросы по предметам и заданиям.",
-                    ),
-                    ("Расписание и сессия", "Занятия, зачёты и экзамены."),
-                    (
-                        "Студенческая жизнь",
-                        "Мероприятия и жизнь университета.",
-                    ),
-                    ("Учебный процесс", "Обсуждение учёбы."),
-                    ("Прочее", "Другие вопросы."),
-                ],
+            first_ids = select(func.min(Post.id)).group_by(Post.topic_id)
+            db.execute(
+                update(Post)
+                .where(Post.id.in_(first_ids))
+                .values(is_first_post=1)
             )
 
-        for sql in [
-            "CREATE INDEX IF NOT EXISTS idx_profile_requests_status "
-            "ON profile_requests (status, created_at);",
-            "CREATE INDEX IF NOT EXISTS idx_profile_requests_user "
-            "ON profile_requests (user_id, created_at);",
-            "CREATE INDEX IF NOT EXISTS idx_topics_category "
-            "ON topics (category_id, created_at);",
-            "CREATE INDEX IF NOT EXISTS idx_posts_topic "
-            "ON posts (topic_id, created_at);",
-            "CREATE INDEX IF NOT EXISTS idx_posts_review "
-            "ON posts (needs_review, is_hidden, is_deleted);",
-            "CREATE INDEX IF NOT EXISTS idx_topics_review "
-            "ON topics (needs_review, is_hidden, is_deleted);",
-        ]:
-            cursor.execute(sql)
+        # В старой базе таблицы могут быть созданы без индексов.
+        for table in Base.metadata.tables.values():
+            for index in table.indexes:
+                index.create(conn, checkfirst=True)
+
+        roles = set(db.scalars(select(Role.name)))
+        for name in ("student", "teacher", "admin"):
+            if name not in roles:
+                db.add(Role(name=name))
+        if first_start:
+            categories = [
+                ("Объявления", "Новости и важные объявления."),
+                (
+                    "Вопросы преподавателям",
+                    "Вопросы по предметам и заданиям.",
+                ),
+                ("Расписание и сессия", "Занятия, зачёты и экзамены."),
+                (
+                    "Студенческая жизнь",
+                    "Мероприятия и жизнь университета.",
+                ),
+                ("Учебный процесс", "Обсуждение учёбы."),
+                ("Прочее", "Другие вопросы."),
+            ]
+            for title, description in categories:
+                db.add(Category(title=title, description=description))
 
 
 def empty_forum(db):
-    return not db.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+    return db.scalar(select(User.id).limit(1)) is None
 
 
 def profile_exists(db, profile_type, values, exclude_id=0):
-    # Сравниваем и подтверждённые анкеты, и заявки, ожидающие решения.
-    db.create_function("lower", 1, str.casefold)
     field = "group_name" if profile_type == "student" else "position"
-    return (
-        db.execute(
-            f"""
-            SELECT 1 FROM (
-                SELECT full_name, institute, {field} FROM users WHERE id != ?
-                UNION ALL
-                SELECT full_name, institute, {field} FROM profile_requests
-                WHERE status='pending' AND profile_type=? AND user_id != ?
+    # Дубликат может быть и среди ещё не рассмотренных заявок.
+    for model in (User, ProfileRequest):
+        query = select(model.id)
+        if model is User:
+            query = query.where(User.id != exclude_id)
+        else:
+            query = query.where(
+                model.user_id != exclude_id,
+                model.status == "pending",
+                model.profile_type == profile_type,
             )
-            WHERE lower(trim(coalesce(full_name, ''))) = lower(?)
-                AND lower(trim(coalesce(institute, ''))) = lower(?)
-                AND lower(trim(coalesce({field}, ''))) = lower(?)
-            LIMIT 1
-            """,
-            (
-                exclude_id,
-                profile_type,
-                exclude_id,
-                values["full_name"],
-                values["institute"],
-                values[field],
-            ),
-        ).fetchone()
-        is not None
-    )
-
-
-def rows(db, sql, args=()):
-    return [dict(row) for row in db.execute(sql, args)]
+        for key in ("full_name", "institute", field):
+            column = func.trim(func.coalesce(getattr(model, key), ""))
+            query = query.where(
+                func.casefold(column) == values[key].casefold()
+            )
+        if db.scalar(query.limit(1)) is not None:
+            return True
+    return False

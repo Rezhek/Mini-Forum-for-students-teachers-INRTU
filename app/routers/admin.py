@@ -1,8 +1,10 @@
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import and_, case, func, select
 
 from app.config import templates
-from app.database import database, rows
+from app.database import database
+from app.models import Category, Post, ProfileRequest, Role, Topic, User
 from app.services.permissions import require_admin
 
 router = APIRouter(tags=["Администрирование"])
@@ -22,15 +24,21 @@ def moderation_dashboard(request: Request):
         if any(search.casefold() in name.casefold() for name in names):
             accounts.append(person)
     with database() as db:
-        categories = rows(
-            db,
-            """
-            SELECT c.id, c.title, c.description, COUNT(t.id) AS topic_count
-            FROM categories c LEFT JOIN topics t ON t.category_id=c.id
-                AND t.is_deleted=0
-            WHERE c.is_deleted=0 GROUP BY c.id ORDER BY c.title
-            """,
-        )
+        categories = db.execute(
+            select(
+                Category.id,
+                Category.title,
+                Category.description,
+                func.count(Topic.id).label("topic_count"),
+            )
+            .outerjoin(
+                Topic,
+                and_(Topic.category_id == Category.id, Topic.is_deleted == 0),
+            )
+            .where(Category.is_deleted == 0)
+            .group_by(Category.id)
+            .order_by(Category.title)
+        ).all()
     return templates.TemplateResponse(
         request=request,
         name="admin/dashboard.html",
@@ -48,41 +56,30 @@ def moderation_dashboard(request: Request):
 def review_profile(request, request_id, approve, reason=""):
     actor = require_admin(request)
     with database(True) as db:
-        item = db.execute(
-            """
-            SELECT * FROM profile_requests
-            WHERE id=? AND status='pending'
-            """,
-            (request_id,),
-        ).fetchone()
-        if not item:
+        item = db.get(ProfileRequest, request_id)
+        if not item or item.status != "pending":
             raise HTTPException(404, "Заявка не найдена или уже рассмотрена")
-        if actor["id"] == item["user_id"]:
+        if actor["id"] == item.user_id:
             raise HTTPException(403, "Нельзя проверять свою заявку")
         if approve:
-            db.execute(
-                """
-                UPDATE users
-                SET full_name=:full_name, group_name=:group_name,
-                    position=:position, institute=:institute,
-                    irnitu_url=:irnitu_url,
-                    display_name=COALESCE(
-                        NULLIF(:display_name, ''), display_name, username
-                    ),
-                    is_verified=CASE WHEN :request_type='registration'
-                        THEN 1 ELSE is_verified END
-                WHERE id=:user_id
-                """,
-                dict(item),
+            account = item.user
+            for field in (
+                "full_name",
+                "group_name",
+                "position",
+                "institute",
+                "irnitu_url",
+            ):
+                setattr(account, field, getattr(item, field))
+            account.display_name = (
+                item.display_name or account.display_name or account.username
             )
-        decision = "approved" if approve else "rejected"
-        db.execute(
-            """
-            UPDATE profile_requests SET status=?, reviewer_id=?,
-                reviewed_at=CURRENT_TIMESTAMP, review_reason=? WHERE id=?
-            """,
-            (decision, actor["id"], reason, request_id),
-        )
+            if item.request_type == "registration":
+                account.is_verified = 1
+        item.status = "approved" if approve else "rejected"
+        item.reviewer_id = actor["id"]
+        item.reviewed_at = func.current_timestamp()
+        item.review_reason = reason
     return RedirectResponse("/moderation#profiles", status_code=303)
 
 
@@ -108,62 +105,83 @@ def required(text):
 
 def pending_items():
     with database() as db:
-        result = {
-            "profiles": rows(
-                db,
-                """
-                SELECT pr.id, pr.user_id, pr.request_type, pr.profile_type,
-                    pr.full_name, pr.group_name, pr.position, pr.institute,
-                    pr.irnitu_url,
-                    pr.display_name, pr.status, pr.created_at, u.username,
-                    u.full_name AS old_full_name, u.institute AS old_institute,
-                    u.group_name AS old_group_name, u.position AS old_position,
-                    u.display_name AS old_display_name
-                FROM profile_requests pr
-                JOIN users u ON u.id=pr.user_id WHERE pr.status='pending'
-                ORDER BY pr.id
-                """,
-            ),
-            "topics": rows(
-                db,
-                """
-                SELECT t.id, t.title, u.username, t.author_id, t.review_reason,
-                    t.pending_edit,
-                    (SELECT content FROM posts WHERE topic_id=t.id
-                        AND is_first_post=1) AS content
-                FROM topics t JOIN users u ON u.id=t.author_id
-                WHERE needs_review=1 AND is_deleted=0 ORDER BY t.id
-                """,
-            ),
-            "posts": rows(
-                db,
-                """
-                SELECT p.id, p.topic_id, t.title, u.username, p.author_id,
-                    p.content, p.review_reason, p.pending_edit
-                FROM posts p JOIN topics t ON p.topic_id=t.id JOIN users u
-                    ON u.id=p.author_id
-                WHERE p.needs_review=1 AND p.is_deleted=0 AND t.is_deleted=0
-                ORDER BY p.id
-                """,
-            ),
+        profiles = (
+            select(
+                ProfileRequest.id,
+                ProfileRequest.user_id,
+                ProfileRequest.request_type,
+                ProfileRequest.profile_type,
+                ProfileRequest.full_name,
+                ProfileRequest.group_name,
+                ProfileRequest.position,
+                ProfileRequest.institute,
+                ProfileRequest.irnitu_url,
+                ProfileRequest.display_name,
+                ProfileRequest.status,
+                ProfileRequest.created_at,
+                User.username,
+                User.full_name.label("old_full_name"),
+                User.institute.label("old_institute"),
+                User.group_name.label("old_group_name"),
+                User.position.label("old_position"),
+                User.display_name.label("old_display_name"),
+            )
+            .join(ProfileRequest.user)
+            .where(ProfileRequest.status == "pending")
+            .order_by(ProfileRequest.id)
+        )
+        topics = (
+            select(
+                Topic.id,
+                Topic.title,
+                User.username,
+                Topic.author_id,
+                Topic.review_reason,
+                Topic.pending_edit,
+                Post.content,
+            )
+            .join(Topic.author)
+            .outerjoin(
+                Post, and_(Post.topic_id == Topic.id, Post.is_first_post == 1)
+            )
+            .where(Topic.needs_review == 1, Topic.is_deleted == 0)
+            .order_by(Topic.id)
+        )
+        posts = (
+            select(
+                Post.id,
+                Post.topic_id,
+                Topic.title,
+                User.username,
+                Post.author_id,
+                Post.content,
+                Post.review_reason,
+                Post.pending_edit,
+            )
+            .join(Post.topic)
+            .join(Post.author)
+            .where(
+                Post.needs_review == 1,
+                Post.is_deleted == 0,
+                Topic.is_deleted == 0,
+            )
+            .order_by(Post.id)
+        )
+        return {
+            "profiles": db.execute(profiles).mappings().all(),
+            "topics": db.execute(topics).mappings().all(),
+            "posts": db.execute(posts).mappings().all(),
         }
-        return result
 
 
 @router.post("/moderation/topics/{topic_id}/close")
 def close_topic(request: Request, topic_id: int, closed: bool = Form(True)):
     require_admin(request)
     with database(True) as db:
-        if not db.execute(
-            """
-            UPDATE topics SET is_closed=? WHERE id=? AND is_deleted=0
-                AND category_id IN (
-                    SELECT id FROM categories WHERE is_deleted=0
-                )
-            """,
-            (closed, topic_id),
-        ).rowcount:
+        topic = db.get(Topic, topic_id)
+        if not topic or topic.is_deleted or topic.category.is_deleted:
             raise HTTPException(404, "Тема недоступна")
+        topic.is_closed = closed
     if request.query_params.get("topic"):
         return RedirectResponse(f"/topics/{topic_id}", status_code=303)
     return {"closed": closed}
@@ -181,60 +199,28 @@ def review(
     if kind not in ("posts", "topics"):
         raise HTTPException(400, "Укажите posts или topics")
     with database(True) as db:
-        item = db.execute(
-            f"""
-            SELECT * FROM {kind} WHERE id=? AND needs_review=1
-                AND is_deleted=0
-            """,
-            (item_id,),
-        ).fetchone()
-        if not item:
+        item = db.get(Topic if kind == "topics" else Post, item_id)
+        if not item or not item.needs_review or item.is_deleted:
             raise HTTPException(404, "Нет такой публикации в очереди")
-        if (
-            kind == "posts"
-            and not db.execute(
-                "SELECT 1 FROM topics WHERE id=? AND is_deleted=0",
-                (item["topic_id"],),
-            ).fetchone()
-        ):
+        if kind == "posts" and item.topic.is_deleted:
             raise HTTPException(
                 404, "Тема удалена. Рассмотреть сообщение уже нельзя."
             )
-        comment = "" if approve else required(reason)
+        item.review_reason = "" if approve else required(reason)
         # При отказе отклоняем только правку, сохраняя исходный текст.
-        if item["pending_edit"] is not None:
+        if item.pending_edit is not None:
             field = "title" if kind == "topics" else "content"
-            if approve:
-                db.execute(
-                    f"""
-                    UPDATE {kind} SET {field}=pending_edit,
-                        edited_at=CURRENT_TIMESTAMP
-                    WHERE id=? AND {field} != pending_edit
-                    """,
-                    (item_id,),
-                )
-            db.execute(
-                f"""
-                UPDATE {kind} SET pending_edit=NULL, needs_review=0,
-                    review_reason=?,
-                updated_at=CURRENT_TIMESTAMP WHERE id=?
-                """,
-                (comment, item_id),
-            )
+            if approve and getattr(item, field) != item.pending_edit:
+                setattr(item, field, item.pending_edit)
+                item.edited_at = func.current_timestamp()
+            item.pending_edit = None
         else:
-            db.execute(
-                f"""
-                UPDATE {kind} SET needs_review=0, is_hidden=0, is_deleted=?,
-                    review_reason=?,
-                updated_at=CURRENT_TIMESTAMP WHERE id=?
-                """,
-                (not approve, comment, item_id),
-            )
+            item.is_hidden = 0
+            item.is_deleted = not approve
+        item.needs_review = 0
+        item.updated_at = func.current_timestamp()
         if kind == "posts":
-            db.execute(
-                "UPDATE topics SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (item["topic_id"],),
-            )
+            item.topic.updated_at = func.current_timestamp()
     if request.query_params.get("dashboard"):
         return RedirectResponse("/moderation", status_code=303)
     return {"approved": approve}
@@ -242,17 +228,24 @@ def review(
 
 def users():
     with database() as db:
-        return rows(
-            db,
-            """
-            SELECT u.id, username, display_name, r.name AS role, is_verified,
-                CASE WHEN mute_until>CURRENT_TIMESTAMP THEN mute_until END
-                AS mute_until,
-                CASE WHEN mute_until>CURRENT_TIMESTAMP THEN mute_reason END
-                AS mute_reason
-            FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id>0
-            ORDER BY username
-            """,
+        active = User.mute_until > func.current_timestamp()
+        return (
+            db.execute(
+                select(
+                    User.id,
+                    User.username,
+                    User.display_name,
+                    Role.name.label("role"),
+                    User.is_verified,
+                    case((active, User.mute_until)).label("mute_until"),
+                    case((active, User.mute_reason)).label("mute_reason"),
+                )
+                .join(User.role)
+                .where(User.id > 0)
+                .order_by(User.username)
+            )
+            .mappings()
+            .all()
         )
 
 
@@ -264,32 +257,18 @@ def set_admin(request: Request, user_id: int, grant: bool = Form(...)):
             403, "Только владелец может менять права других пользователей."
         )
     with database(True) as db:
-        target = db.execute(
-            """
-            SELECT r.name AS role, u.position, u.mute_until>CURRENT_TIMESTAMP
-                AS muted
-            FROM users u JOIN roles r ON r.id=u.role_id
-            WHERE u.id=? AND u.id>0 AND u.is_verified=1
-            """,
-            (user_id,),
-        ).fetchone()
-        if not target:
+        target = db.get(User, user_id)
+        if not target or target.id <= 0 or not target.is_verified:
             raise HTTPException(404, "Подтверждённый пользователь не найден.")
-        if target["muted"]:
+        if target.muted:
             raise HTTPException(409, "Сначала снимите мут.")
-        if grant == (target["role"] == "admin"):
+        if grant == (target.role.name == "admin"):
             raise HTTPException(409, "Эти права уже установлены.")
         # У преподавателя заполнена должность, у студента — группа.
         role = (
-            "admin"
-            if grant
-            else ("teacher" if target["position"] else "student")
+            "admin" if grant else ("teacher" if target.position else "student")
         )
-        db.execute(
-            "UPDATE users SET role_id=(SELECT id FROM roles "
-            "WHERE name=?) WHERE id=?",
-            (role, user_id),
-        )
+        target.role = db.scalar(select(Role).filter_by(name=role))
     return RedirectResponse("/moderation#users", status_code=303)
 
 
@@ -304,19 +283,17 @@ def mute(
     if hours not in (1, 6, 24, 72, 168):
         raise HTTPException(400, "Недопустимый срок мута")
     with database(True) as db:
-        result = db.execute(
-            """
-            UPDATE users SET mute_until=datetime('now', ?), mute_reason=?
-            WHERE id=? AND id>0 AND role_id IN (
-                SELECT id FROM roles WHERE name IN ('student', 'teacher')
-            )
-            """,
-            (f"+{hours} hours", required(reason), user_id),
-        )
-        if not result.rowcount:
+        target = db.get(User, user_id)
+        if (
+            not target
+            or target.id <= 0
+            or target.role.name not in ("student", "teacher")
+        ):
             raise HTTPException(
                 400, "Мут доступен только для студентов и преподавателей"
             )
+        target.mute_reason = required(reason)
+        target.mute_until = func.datetime("now", f"+{hours} hours")
     if request.query_params.get("dashboard"):
         return RedirectResponse("/moderation#users", status_code=303)
     return {"hours": hours}
@@ -326,14 +303,11 @@ def mute(
 def unmute(request: Request, user_id: int):
     require_admin(request)
     with database(True) as db:
-        if not db.execute(
-            """
-            UPDATE users SET mute_until=NULL, mute_reason=NULL
-            WHERE id=? AND mute_until>CURRENT_TIMESTAMP
-            """,
-            (user_id,),
-        ).rowcount:
+        target = db.get(User, user_id)
+        if not target or not target.muted:
             raise HTTPException(404, "Активного мута нет")
+        target.mute_until = None
+        target.mute_reason = None
     if request.query_params.get("dashboard"):
         return RedirectResponse("/moderation#users", status_code=303)
     return {"muted": False}
@@ -355,33 +329,26 @@ def save_category(
     require_admin(request)
     title = required(title)
     with database(True) as db:
-        for row in db.execute("SELECT id,title,is_deleted FROM categories"):
-            if (
-                row["id"] != category_id
-                and row["title"].casefold() == title.casefold()
-            ):
-                if row["is_deleted"] and not category_id:
-                    db.execute(
-                        "UPDATE categories SET is_deleted=0, title=?, "
-                        "description=? WHERE id=?",
-                        (title, description, row["id"]),
-                    )
-                    return category_result(request, {"id": row["id"]})
-                raise HTTPException(409, "Категория уже существует")
+        existing = db.scalar(
+            select(Category).where(
+                func.casefold(Category.title) == title.casefold(),
+                Category.id != category_id,
+            )
+        )
+        if existing and (not existing.is_deleted or category_id):
+            raise HTTPException(409, "Категория уже существует")
         if category_id:
-            if not db.execute(
-                """
-                UPDATE categories SET title=?, description=?
-                WHERE id=? AND is_deleted=0
-                """,
-                (title, description, category_id),
-            ).rowcount:
+            category = db.get(Category, category_id)
+            if not category or category.is_deleted:
                 raise HTTPException(404, "Категория недоступна")
         else:
-            category_id = db.execute(
-                "INSERT INTO categories(title,description) VALUES (?,?)",
-                (title, description),
-            ).lastrowid
+            category = existing or Category()
+            category.is_deleted = 0
+            db.add(category)
+        category.title = title
+        category.description = description
+        db.flush()
+        category_id = category.id
     return category_result(request, {"id": category_id})
 
 
@@ -389,22 +356,18 @@ def save_category(
 def delete_category(request: Request, category_id: int):
     require_admin(request)
     with database(True) as db:
-        row = db.execute(
-            "SELECT title FROM categories WHERE id=? AND is_deleted=0",
-            (category_id,),
-        ).fetchone()
-        if not row:
+        category = db.get(Category, category_id)
+        if not category or category.is_deleted:
             raise HTTPException(404, "Категория недоступна")
-        if db.execute(
-            "SELECT 1 FROM topics WHERE category_id=? AND is_deleted=0",
-            (category_id,),
-        ).fetchone():
+        if db.scalar(
+            select(Topic.id)
+            .filter_by(category_id=category_id, is_deleted=0)
+            .limit(1)
+        ):
             raise HTTPException(
                 409,
                 "Сначала удалите темы категории, включая ожидающие проверки",
             )
         # Не удаляем связанные записи через ON DELETE CASCADE.
-        db.execute(
-            "UPDATE categories SET is_deleted=1 WHERE id=?", (category_id,)
-        )
+        category.is_deleted = 1
     return category_result(request, {"deleted": category_id})
