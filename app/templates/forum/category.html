@@ -1,39 +1,45 @@
 {% extends "base.html" %}
 {% block title %}{{ category.title }}{% endblock %}
 
+{% block page_class %}board{% endblock %}
 {% block content %}
-<p><a href="/">← Все категории</a></p>
-<section class="panel">
+{% set can_create = user and not user.mute_until and (user.is_verified or user.role_name == 'admin') %}
+<nav class="crumbs" aria-label="Навигация">
+    <a href="/">← Все категории</a>
+</nav>
+<div class="page-heading">
     <h1>{{ category.title }}</h1>
-    <p class="muted">{{ category.description }}</p>
-</section>
+    {% if can_create and topics %}<a class="jump" href="#new-topic">Создать тему</a>{% endif %}
+</div>
+{% if category.description %}<p class="muted">{{ category.description }}</p>{% endif %}
 
-{% for topic in topics %}
-<section class="topic">
-    <h3><a href="/topics/{{ topic.id }}">{{ topic.title }}</a>
-        {% if topic.is_closed %}<span class="muted">(закрыта)</span>{% endif %}
-    </h3>
-    <div class="topic-meta">
-        Автор: {{ topic.display_name or topic.username }}
-        · Создана: {{ topic.created_at }}
-        · Ответов: {{ topic.post_count }}
-    </div>
-</section>
-{% else %}
-<section class="panel">В этой категории пока нет тем.</section>
-{% endfor %}
+<div class="categories">
+    {% for topic in topics %}
+        <article class="category">
+            <div>
+                <h2><a href="/topics/{{ topic.id }}">{{ topic.title }}</a>
+                    {% if topic.is_closed %}<span class="badge">Закрыта</span>{% endif %}
+                </h2>
+                <div class="topic-meta">{{ author_link(topic) }} · {{ topic.created_at }}</div>
+            </div>
+            <span class="badge">Ответов: {{ topic.post_count }}</span>
+        </article>
+    {% else %}
+        <p class="muted">В этой категории пока нет тем.</p>
+    {% endfor %}
+</div>
 
 {% if user and user.mute_until %}
     <p>Создание тем временно недоступно.</p>
-{% elif user and (user.is_verified or user.role_name == 'admin') %}
-<section class="panel">
+{% elif can_create %}
+<section class="panel" id="new-topic">
     <h2>Создать тему</h2>
     <form method="post" action="/topics">
         <input type="hidden" name="category_id" value="{{ category.id }}">
-        <label>Название темы</label>
-        <input name="title" maxlength="160" required>
-        <label>Текст первого сообщения</label>
-        <textarea name="content" maxlength="10000" required></textarea>
+        <label for="title">Название темы</label>
+        <input id="title" name="title" maxlength="160" required>
+        <label for="content">Текст первого сообщения (необязательно)</label>
+        <textarea id="content" name="content" maxlength="10000"></textarea>
         <button type="submit">Опубликовать тему</button>
     </form>
 </section>

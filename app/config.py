@@ -1,5 +1,7 @@
 import os
 
+from fastapi.templating import Jinja2Templates
+
 
 def read_env(path):
     settings = {}
@@ -13,7 +15,11 @@ def read_env(path):
                 continue
             name, value = line.split("=", 1)
             value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            if (
+                len(value) >= 2
+                and value[0] == value[-1]
+                and value[0] in ("'", '"')
+            ):
                 value = value[1:-1]
             settings[name.strip()] = value
     return settings
@@ -31,9 +37,12 @@ def setting(name, default):
 class Config:
     APP_NAME = setting("APP_NAME", "Мини-форум ИрНИТУ")
     DATABASE_URL = setting("DATABASE_URL", "sqlite:///./data/forum.db")
-    # Для локальной разработки: 0 отключает внешнюю проверку для всего сервера.
+    # При значении 0 публикации пользователей проверяет администратор.
     VIDEOCENSOR_ENABLED = setting("VIDEOCENSOR_ENABLED", "0") == "1"
     VIDEOCENSOR_API_KEY = setting("VIDEOCENSOR_API_KEY", "")
-    SECRET_KEY = setting("SECRET_KEY", "dev-secret-key")
+
 
 config = Config()
+templates = Jinja2Templates(
+    directory=os.path.join(project_dir, "app", "templates")
+)

@@ -3,18 +3,27 @@ from fastapi import FastAPI, HTTPException, Request
 
 from app.config import config
 from app.database import database, init_db
-from app.routers import auth, forum, profile, admin as api
+from app.routers import admin as api
+from app.routers import auth, forum, profile
 from app.services import review
 from app.services.permissions import digest, get_current_user
 
 
 def client(token):
     cookie = ("forum_session=" + token).encode()
-    return Request({"type": "http", "query_string": b"", "app": FastAPI(), "headers": [(b"cookie", cookie)]})
+    return Request(
+        {
+            "type": "http",
+            "query_string": b"",
+            "app": FastAPI(),
+            "headers": [(b"cookie", cookie)],
+        }
+    )
 
 
 @pytest.fixture
 def users(tmp_path, monkeypatch):
+    # У каждого теста своя база, рабочие данные форума не затрагиваются.
     monkeypatch.setattr(config, "DATABASE_URL", str(tmp_path / "test.db"))
     monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
     monkeypatch.setattr(config, "VIDEOCENSOR_API_KEY", "")
@@ -22,11 +31,22 @@ def users(tmp_path, monkeypatch):
     init_db()
     with database(True) as db:
         for name in ("admin", "student", "teacher"):
-            user_id = db.execute("""INSERT INTO users(username,password_hash,role_id,is_verified)
-                SELECT ?,?,id,1 FROM roles WHERE name=?""", (name,digest("pass"),name)).lastrowid
-            db.execute("INSERT INTO sessions VALUES(?,?,datetime('now','+1 day'))",
-                       (digest(name), user_id))
-        db.execute("UPDATE users SET full_name='Студент', institute='ИИТ', group_name='Г1' WHERE id=2")
+            user_id = db.execute(
+                """
+                INSERT INTO users(username, password_hash, role_id,
+                    is_verified)
+                SELECT ?, ?, id, 1 FROM roles WHERE name=?
+                """,
+                (name, digest("pass"), name),
+            ).lastrowid
+            db.execute(
+                "INSERT INTO sessions VALUES(?,?,datetime('now','+1 day'))",
+                (digest(name), user_id),
+            )
+        db.execute(
+            "UPDATE users SET full_name='Студент', "
+            "institute='ИИТ', group_name='Г1' WHERE id=2"
+        )
     return client("admin"), client("student"), client("teacher")
 
 
@@ -42,36 +62,104 @@ def test_login(users):
 
 def test_registration(users):
     admin, student, teacher = users
-    auth.register(client(""), "newuser", "pass", "student", "Тест", "ИИТ", "Группа", "", "")
+    auth.register(
+        client(""),
+        "newuser",
+        "pass",
+        "student",
+        "Тест",
+        "ИИТ",
+        "Группа",
+        "",
+        "",
+    )
     api.approve_profile(admin, 1)
     with database() as db:
-        assert db.execute("SELECT is_verified FROM users WHERE username='newuser'").fetchone()[0]
+        assert db.execute(
+            "SELECT is_verified FROM users WHERE username='newuser'"
+        ).fetchone()[0]
 
 
 def test_profile(users):
     admin, user, teacher = users
     profile.edit_profile(user, "Student", None, None, None, None)
-    assert not profile.profile(user)["user"]["display_name"]
+    assert not profile.profile(user).context["current"]["display_name"]
     api.approve_profile(admin, 1)
-    assert profile.profile(user)["user"]["display_name"] == "Student"
+    assert (
+        profile.profile(user).context["current"]["display_name"] == "Student"
+    )
     profile.edit_profile(user, "Other", None, None, None, None)
     api.reject_profile(admin, 2, "Нет")
-    assert profile.profile(user)["user"]["display_name"] == "Student"
+    assert (
+        profile.profile(user).context["current"]["display_name"] == "Student"
+    )
+
+
+def test_title_only_topic(users):
+    admin, student, teacher = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    assert (
+        forum.create_topic(student, category, "Title", "  ")["status"]
+        == "pending"
+    )
+    assert api.pending_items()["topics"][0]["content"] is None
+    api.review(admin, "topics", 1, True)
+    assert "Сообщений пока нет" in forum.topic_page(student, 1).body.decode()
+    with pytest.raises(HTTPException):
+        forum.create_post(teacher, 1, "  ")
+    forum.create_post(teacher, 1, "Reply")
+    api.review(admin, "posts", 1, True)
+    init_db()
+    assert "Ответов: 1" in forum.category_page(student, category).body.decode()
+    forum.edit_topic(student, 1, "New title")
+    assert api.pending_items()["topics"][0]["content"] is None
+    forum.delete_post(teacher, 1)
+    assert "Ответов: 0" in forum.category_page(student, category).body.decode()
+
+
+def test_title_only_limit(users):
+    admin, student, _ = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    for i in range(5):
+        forum.create_topic(student, category, str(i), "")
+    with pytest.raises(HTTPException) as error:
+        forum.create_topic(student, category, "Sixth", "")
+    assert error.value.status_code == 429
+
+
+def test_existing_topic_migration(users):
+    admin, _, _ = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(admin, category, "Title", "Intro")
+    forum.create_post(admin, 1, "Reply")
+    with database(True) as db:
+        db.execute("ALTER TABLE posts DROP COLUMN is_first_post")
+    init_db()
+    with database() as db:
+        assert [
+            row[0]
+            for row in db.execute(
+                "SELECT is_first_post FROM posts ORDER BY id"
+            )
+        ] == [1, 0]
 
 
 def test_topic(users):
     admin, user, teacher = users
     category = api.save_category(admin, "New", "", 0)["id"]
-    assert forum.create_topic(user, category, "Title", "Hello")["status"] == "pending"
-    assert api.queue(admin)["topics"][0]["content"] == "Hello"
-    api.review(admin, "topics", 1, True, "")
+    assert (
+        forum.create_topic(user, category, "Title", "Hello")["status"]
+        == "pending"
+    )
+    assert api.pending_items()["topics"][0]["content"] == "Hello"
+    api.review(admin, "topics", 1, True)
     assert forum.create_post(user, 1, "Hello")["status"] == "pending"
-    assert "повтор" in api.queue(admin)["posts"][0]["review_reason"]
-    api.review(admin, "posts", 2, False, "Спам")
+    assert "повтор" in api.pending_items()["posts"][0]["review_reason"]
+    api.review(admin, "posts", 2, False, "Причина")
     forum.create_post(user, 1, "Reply")
-    api.review(admin, "posts", 3, True, "")
+    api.review(admin, "posts", 3, True)
     forum.edit_post(user, 3, "Edited")
-    api.review(admin, "posts", 3, False, "Спам")
+    api.review(admin, "posts", 3, False, "Причина")
     api.close_topic(admin, 1, True)
     with pytest.raises(HTTPException):
         forum.create_post(user, 1, "Closed")
@@ -83,7 +171,9 @@ def test_topic(users):
     with pytest.raises(HTTPException):
         forum.category_page(user, category)
     with database() as db:
-        assert db.execute("SELECT is_deleted FROM topics WHERE id=1").fetchone()[0]
+        assert db.execute(
+            "SELECT is_deleted FROM topics WHERE id=1"
+        ).fetchone()[0]
     assert api.save_category(admin, "New", "", 0)["id"] == category
 
 
@@ -91,13 +181,15 @@ def test_mute(users):
     admin, user, teacher = users
     category = api.save_category(admin, "New", "", 0)["id"]
     forum.create_topic(user, category, "Title", "Hello")
-    api.review(admin, "topics", 1, True, "")
+    api.review(admin, "topics", 1, True)
     api.mute(admin, 2, "spam", 24)
     assert get_current_user(user)["mute_until"]
-    for action in (lambda: forum.create_topic(user, category, "Title", "Text"),
-                   lambda: forum.create_post(user, 1, "Reply"),
-                   lambda: forum.edit_topic(user, 1, "Edit"),
-                   lambda: forum.edit_post(user, 1, "Edit")):
+    for action in (
+        lambda: forum.create_topic(user, category, "Title", "Text"),
+        lambda: forum.create_post(user, 1, "Reply"),
+        lambda: forum.edit_topic(user, 1, "Edit"),
+        lambda: forum.edit_post(user, 1, "Edit"),
+    ):
         with pytest.raises(HTTPException) as error:
             action()
         assert error.value.status_code == 403
@@ -107,9 +199,15 @@ def test_mute(users):
     assert not get_current_user(user)["mute_until"]
     api.mute(admin, 2, "spam", 1)
     with database(True) as db:
-        db.execute("UPDATE users SET mute_until=datetime('now','-1 minute') WHERE id=2")
+        db.execute(
+            "UPDATE users SET "
+            "mute_until=datetime('now','-1 minute') WHERE id=2"
+        )
     assert not get_current_user(user)["mute_until"]
-    assert forum.create_topic(user, category, "New", "New topic")["status"] == "pending"
+    assert (
+        forum.create_topic(user, category, "New", "New topic")["status"]
+        == "pending"
+    )
 
 
 def test_permissions(users):
@@ -118,25 +216,30 @@ def test_permissions(users):
         with pytest.raises(HTTPException):
             api.mute(person, 2, "spam", 1)
         with pytest.raises(HTTPException):
-            api.queue(person)
+            api.moderation_dashboard(person)
     with pytest.raises(HTTPException):
         api.mute(admin, 1, "spam", 1)
 
 
-@pytest.mark.parametrize("error, reason", [
-    (review.requests.Timeout, "Превышено время ожидания VideoCensor"),
-    (review.requests.ConnectionError, "Не удалось подключиться к VideoCensor"),
-    (review.requests.exceptions.SSLError, "Ошибка защищённого соединения с VideoCensor"),
-    (ValueError, "VideoCensor вернул некорректный ответ"),
-    (review.requests.RequestException, "Ошибка запроса к VideoCensor"),
-])
-def test_filter(monkeypatch, error, reason):
+@pytest.mark.parametrize(
+    "error",
+    [
+        review.requests.Timeout,
+        review.requests.ConnectionError,
+        review.requests.exceptions.SSLError,
+        ValueError,
+        review.requests.RequestException,
+    ],
+)
+def test_filter(monkeypatch, error):
     monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
     monkeypatch.setattr(config, "VIDEOCENSOR_API_KEY", "test")
+
     def offline(*args, **kwargs):
         raise error()
+
     monkeypatch.setattr(review.requests, "post", offline)
-    assert review.check_text("Текст")[1] == reason
+    assert review.check_text("Текст")[1] == "Ошибка запроса к VideoCensor"
     assert review.check_text("https://example.org " * 4)[1] == "Возможный спам"
 
 
@@ -144,45 +247,65 @@ def test_pending_edit(users):
     admin, user, teacher = users
     category = api.save_category(admin, "New", "", 0)["id"]
     forum.create_topic(user, category, "Title", "Hello")
-    api.review(admin, "topics", 1, True, "")
+    api.review(admin, "topics", 1, True)
     forum.edit_post(user, 1, "Change")
-    api.review(admin, "posts", 1, False, "Нет")
+    api.review(admin, "posts", 1, False, "Причина")
     with database() as db:
-        assert db.execute("SELECT content FROM posts WHERE id=1 AND is_deleted=0").fetchone()[0] == "Hello"
+        assert (
+            db.execute(
+                "SELECT content FROM posts WHERE id=1 AND is_deleted=0"
+            ).fetchone()[0]
+            == "Hello"
+        )
     forum.edit_topic(user, 1, "New title")
-    api.review(admin, "topics", 1, True, "")
-    assert profile.profile(user)["topics"][0]["title"] == "New title"
+    api.review(admin, "topics", 1, True)
+    assert profile.profile(user).context["topics"][0]["title"] == "New title"
 
 
-@pytest.mark.parametrize("url, expected", [
-    ("https://www.istu.edu/staff/123", 303),
-    ("http://istu.edu/", 303),
-    ("https://", 400),
-    ("https:///staff", 400),
-    ("https://example org/", 400),
-    ("javascript:alert(1)", 400),
-])
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://www.istu.edu/staff/123", 303),
+        ("http://istu.edu/", 303),
+        ("https://", 400),
+        ("https:///staff", 400),
+        ("https://example org/", 400),
+        ("javascript:alert(1)", 400),
+    ],
+)
 def test_teacher_url(users, url, expected):
-    response = auth.register(client(""), "teacher1", "pass", "teacher",
-                             "Тест", "ИИТ", "", "Доцент", url)
+    response = auth.register(
+        client(""),
+        "teacher1",
+        "pass",
+        "teacher",
+        "Тест",
+        "ИИТ",
+        "",
+        "Доцент",
+        url,
+    )
     assert response.status_code == expected
 
 
 def test_dashboard(users):
     admin, user, teacher = users
     category = api.save_category(admin, "New", "", 0)["id"]
-    forum.create_topic(admin, category, "Title", "Hello")
+    forum.create_topic(user, category, "Title", "Hello")
     profile.edit_profile(user, "UpdatedName", None, None, None, None)
     page = api.moderation_dashboard(admin).body.decode()
     assert "UpdatedName" in page and "Hello" in page
     assert "/moderation/review/topics/1?dashboard=1" in page
     admin = client("admin")
     admin.scope["query_string"] = b"dashboard=1"
-    result = api.review(admin, "topics", 1, True, "")
-    assert result.status_code == 303 and result.headers["location"] == "/moderation"
+    result = api.review(admin, "topics", 1, True)
+    assert (
+        result.status_code == 303
+        and result.headers["location"] == "/moderation"
+    )
     forum.create_post(user, 1, "Reply")
     assert "Reply" in api.moderation_dashboard(admin).body.decode()
-    api.review(admin, "posts", 2, False, "Spam")
+    api.review(admin, "posts", 2, False, "Причина")
     assert "Reply" not in api.moderation_dashboard(admin).body.decode()
     with pytest.raises(HTTPException):
         api.moderation_dashboard(user)
@@ -196,8 +319,14 @@ def test_disabled_api(monkeypatch):
         pytest.fail("Запрос к отключённому API")
 
     monkeypatch.setattr(review.requests, "post", unexpected_request)
-    assert review.check_text("Ура" + "!" * 30)[1] == "Автоматическая проверка отключена"
-    assert review.check_text("Тестовая публикация")[1] == "Автоматическая проверка отключена"
+    assert (
+        review.check_text("Ура" + "!" * 30)[1]
+        == "Автоматическая проверка отключена"
+    )
+    assert (
+        review.check_text("Тестовая публикация")[1]
+        == "Автоматическая проверка отключена"
+    )
     assert review.check_text("https://example.org " * 4)[1] == "Возможный спам"
 
 
@@ -206,11 +335,16 @@ def test_env_file(tmp_path, monkeypatch):
 
     path = tmp_path / ".env"
     assert read_env(path) == {}
-    path.write_text('# test\nVIDEOCENSOR_API_KEY="test=key"\nVIDEOCENSOR_ENABLED=0\n', encoding="utf-8-sig")
+    path.write_text(
+        '# test\nVIDEOCENSOR_API_KEY="test=key"\nVIDEOCENSOR_ENABLED=0\n',
+        encoding="utf-8-sig",
+    )
     values = read_env(path)
     assert values["VIDEOCENSOR_API_KEY"] == "test=key"
     monkeypatch.delenv("VIDEOCENSOR_ENABLED", raising=False)
-    monkeypatch.setitem(settings, "VIDEOCENSOR_ENABLED", values["VIDEOCENSOR_ENABLED"])
+    monkeypatch.setitem(
+        settings, "VIDEOCENSOR_ENABLED", values["VIDEOCENSOR_ENABLED"]
+    )
     assert setting("VIDEOCENSOR_ENABLED", "1") == "0"
     monkeypatch.setenv("VIDEOCENSOR_ENABLED", "1")
     assert setting("VIDEOCENSOR_ENABLED", "0") == "1"
@@ -223,11 +357,14 @@ def test_pending_in_browser(users, monkeypatch):
     result = forum.create_topic(user, category, "Title", "блять")
     assert result.status_code == 303
     assert result.headers["location"] == f"/categories/{category}?pending=1"
-    api.review(admin, "topics", 1, True, "")
+    api.review(admin, "topics", 1, True)
     monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", False)
     reply = forum.create_post(user, 1, "https://example.org " * 4)
     assert reply.headers["location"] == "/topics/1?pending=1"
-    assert forum.create_post(user, 1, "Привет").headers["location"] == "/topics/1?pending=1"
+    assert (
+        forum.create_post(user, 1, "Привет").headers["location"]
+        == "/topics/1?pending=1"
+    )
     monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", True)
     edit = forum.edit_post(user, 1, "БЛЯТЬ!")
     assert edit.headers["location"] == "/topics/1?pending=1"
@@ -243,7 +380,10 @@ def test_auto_censor(users, monkeypatch):
 
         def json(self):
             text = calls[-1]
-            return {"flaggedCount": text.count("мат"), "cleanText": text.replace("мат", "***")}
+            return {
+                "flaggedCount": text.count("мат"),
+                "cleanText": text.replace("мат", "***"),
+            }
 
     def post(url, json, **kwargs):
         assert url == "https://videocensor.ru/api/v1/analyze/text"
@@ -257,20 +397,37 @@ def test_auto_censor(users, monkeypatch):
     forum.create_post(user, 1, "Ответ мат")
     forum.create_post(user, 1, "Обычный ответ")
     with database() as db:
-        assert db.execute("SELECT title FROM topics WHERE is_hidden=0").fetchone()[0] == "Тема ***"
-        assert [r[0] for r in db.execute("SELECT content FROM posts WHERE is_hidden=0 ORDER BY id")] == [
-            "Текст ***", "Ответ ***", "Обычный ответ"]
+        assert (
+            db.execute(
+                "SELECT title FROM topics WHERE is_hidden=0"
+            ).fetchone()[0]
+            == "Тема ***"
+        )
+        assert [
+            r[0]
+            for r in db.execute(
+                "SELECT content FROM posts WHERE is_hidden=0 ORDER BY id"
+            )
+        ] == ["Текст ***", "Ответ ***", "Обычный ответ"]
     forum.edit_topic(user, 1, "Правка мат")
     forum.edit_post(user, 2, "Правка ответа мат")
     with database() as db:
-        assert db.execute("SELECT title FROM topics").fetchone()[0] == "Правка ***"
-        assert db.execute("SELECT content FROM posts WHERE id=2").fetchone()[0] == "Правка ответа ***"
-    assert not api.queue(admin)["topics"] and not api.queue(admin)["posts"]
+        assert (
+            db.execute("SELECT title FROM topics").fetchone()[0]
+            == "Правка ***"
+        )
+        assert (
+            db.execute("SELECT content FROM posts WHERE id=2").fetchone()[0]
+            == "Правка ответа ***"
+        )
+    assert (
+        not api.pending_items()["topics"] and not api.pending_items()["posts"]
+    )
     forum.create_post(user, 1, "https://example.org " * 4)
     assert len(calls) == 5
     text = "Ура" + "а" * 30 + "!" * 30
     assert review.check_text(text) == (text, "")
-    assert api.queue(admin)["posts"][0]["review_reason"] == "Возможный спам"
+    assert api.pending_items()["posts"][0]["review_reason"] == "Возможный спам"
 
 
 @pytest.mark.parametrize("code", [200, 402, 429, 503])
@@ -279,13 +436,25 @@ def test_failed_censorship(users, monkeypatch, code):
     response = review.requests.Response()
     response.status_code = code
     response._content = b'{"flaggedCount":1}'
-    monkeypatch.setattr(review.requests, "post", lambda *args, **kwargs: response)
+    monkeypatch.setattr(
+        review.requests, "post", lambda *args, **kwargs: response
+    )
     assert review.check_text("Тест")[1]
 
 
 def test_retry_registration(users):
     admin, student, teacher = users
-    response = auth.register(client(""), "newuser", "pass", "student", "Тест", "ИИТ", "Группа", "", "")
+    response = auth.register(
+        client(""),
+        "newuser",
+        "pass",
+        "student",
+        "Тест",
+        "ИИТ",
+        "Группа",
+        "",
+        "",
+    )
     token = response.headers["set-cookie"].split(";")[0].split("=")[1]
     user = client(token)
     user_id = get_current_user(user)["id"]
@@ -295,75 +464,149 @@ def test_retry_registration(users):
     assert "Уточните группу" in home and "/register/retry" in home
     page = auth.retry_page(user).body.decode()
     assert 'value="Группа"' in page and 'name="password"' not in page
-    assert auth.retry_registration(user, "admin", "Тест", "ИИТ", "", "", "").status_code == 400
-    assert auth.retry_registration(user, "student", "Тест", "ИИТ", "", "", "").status_code == 400
+    assert (
+        auth.retry_registration(
+            user, "admin", "Тест", "ИИТ", "", "", ""
+        ).status_code
+        == 400
+    )
+    assert (
+        auth.retry_registration(
+            user, "student", "Тест", "ИИТ", "", "", ""
+        ).status_code
+        == 400
+    )
     for _ in range(2):
-        auth.retry_registration(user, "student", "Тест", "ИИТ", "Группа-2", "", "")
+        auth.retry_registration(
+            user, "student", "Тест", "ИИТ", "Группа-2", "", ""
+        )
     assert not get_current_user(user)["is_verified"]
     assert "/register/retry" not in forum.forum_home(user).body.decode()
-    assert len(api.queue(admin)["profiles"]) == 1
+    assert len(api.pending_items()["profiles"]) == 1
     api.approve_profile(admin, 2)
-    auth.retry_registration(user, "teacher", "Тест", "ИИТ", "", "Доцент", "https://example.org")
+    auth.retry_registration(
+        user, "teacher", "Тест", "ИИТ", "", "Доцент", "https://example.org"
+    )
     assert get_current_user(user)["is_verified"]
     assert get_current_user(user)["role_name"] == "student"
-    assert profile.profile(user)["user"]["group_name"] == "Группа-2"
+    assert profile.profile(user).context["current"]["group_name"] == "Группа-2"
     with database() as db:
         assert db.execute("SELECT count(*) FROM users").fetchone()[0] == 4
-        history = db.execute("SELECT status FROM profile_requests WHERE user_id=? ORDER BY id",
-                             (user_id,)).fetchall()
+        history = db.execute(
+            "SELECT status FROM profile_requests WHERE user_id=? ORDER BY id",
+            (user_id,),
+        ).fetchall()
         assert [row[0] for row in history] == ["rejected", "approved"]
 
 
 def test_retry_teacher(users):
     admin, student, teacher = users
-    response = auth.register(client(""), "lecturer", "pass", "teacher", "Тест", "ИИТ",
-                             "", "Доцент", "https://example.org/person")
+    response = auth.register(
+        client(""),
+        "lecturer",
+        "pass",
+        "teacher",
+        "Тест",
+        "ИИТ",
+        "",
+        "Доцент",
+        "https://example.org/person",
+    )
     token = response.headers["set-cookie"].split(";")[0].split("=")[1]
     user = client(token)
     api.reject_profile(admin, 1, "Проверьте ссылку")
-    assert auth.retry_registration(client(""), "teacher", "Тест", "ИИТ", "", "Доцент",
-                                   "https://example.org").headers["location"] == "/login"
-    auth.register(client(""), "second", "pass", "teacher", "Другой", "ИИТ",
-                  "", "Доцент", "https://example.org/other")
-    assert auth.retry_registration(user, "teacher", "другой", "ИИТ", "", "Доцент",
-                                   "https://example.org/other").status_code == 400
-    auth.retry_registration(user, "teacher", "Тест", "ИИТ", "", "Доцент", "https://example.org/new")
+    assert (
+        auth.retry_registration(
+            client(""),
+            "teacher",
+            "Тест",
+            "ИИТ",
+            "",
+            "Доцент",
+            "https://example.org",
+        ).headers["location"]
+        == "/login"
+    )
+    auth.register(
+        client(""),
+        "second",
+        "pass",
+        "teacher",
+        "Другой",
+        "ИИТ",
+        "",
+        "Доцент",
+        "https://example.org/other",
+    )
+    assert (
+        auth.retry_registration(
+            user,
+            "teacher",
+            "другой",
+            "ИИТ",
+            "",
+            "Доцент",
+            "https://example.org/other",
+        ).status_code
+        == 400
+    )
+    auth.retry_registration(
+        user, "teacher", "Тест", "ИИТ", "", "Доцент", "https://example.org/new"
+    )
     api.approve_profile(admin, 3)
-    assert profile.profile(user)["user"]["irnitu_url"] == "https://example.org/new"
+    assert (
+        profile.profile(user).context["current"]["irnitu_url"]
+        == "https://example.org/new"
+    )
 
 
 def test_student_changes(users):
     admin, user, teacher = users
-    before = profile.profile(user)["user"]
+    before = profile.profile(user).context["current"]
     profile.edit_profile(user, "Student", "Новое ФИО", "ИС", "Г2", None)
-    assert profile.profile(user)["user"] == before
+    assert profile.profile(user).context["current"] == before
     assert get_current_user(user)["is_verified"]
     with pytest.raises(HTTPException) as error:
-        profile.edit_profile(user, "Student", "Другая заявка", "ИС", "Г2", None)
+        profile.edit_profile(
+            user, "Student", "Другая заявка", "ИС", "Г2", None
+        )
     assert error.value.status_code == 409
     page = api.moderation_dashboard(admin).body.decode()
     assert "Г1 → Г2" in page and "Студент → Новое ФИО" in page
     api.reject_profile(admin, 1, "Уточните данные")
-    assert profile.profile(user)["user"] == before
+    assert profile.profile(user).context["current"] == before
     profile.edit_profile(user, "Student", "Новое ФИО", "ИС", "Г2", None)
     api.approve_profile(admin, 2)
-    after = profile.profile(user)["user"]
-    assert (after["full_name"], after["institute"], after["group_name"]) == ("Новое ФИО", "ИС", "Г2")
+    after = profile.profile(user).context["current"]
+    assert (after["full_name"], after["institute"], after["group_name"]) == (
+        "Новое ФИО",
+        "ИС",
+        "Г2",
+    )
     assert after["is_verified"] and not after["position"]
 
 
 def test_teacher_changes(users):
     admin, student, teacher = users
-    response = auth.register(client(""), "lecturer2", "pass", "teacher", "Иванов", "ИИТ",
-                             "", "Доцент", "https://example.org/person")
+    response = auth.register(
+        client(""),
+        "lecturer2",
+        "pass",
+        "teacher",
+        "Иванов",
+        "ИИТ",
+        "",
+        "Доцент",
+        "https://example.org/person",
+    )
     user = client(response.headers["set-cookie"].split(";")[0].split("=")[1])
     api.approve_profile(admin, 1)
     with pytest.raises(HTTPException):
         profile.edit_profile(user, "teacher", "Иванов", "ИИТ", "Г1", None)
     profile.edit_profile(user, "teacher", "Иванов", "ИС", None, "Профессор")
-    assert profile.profile(user)["user"]["position"] == "Доцент"
+    assert profile.profile(user).context["current"]["position"] == "Доцент"
     api.approve_profile(admin, 2)
-    current = profile.profile(user)["user"]
+    current = profile.profile(user).context["current"]
     assert current["position"] == "Профессор" and current["is_verified"]
     assert current["irnitu_url"] == "https://example.org/person"
     assert not current["group_name"]
@@ -372,19 +615,41 @@ def test_teacher_changes(users):
 def test_duplicate_profile_changes(users):
     admin, user, teacher = users
     profile.edit_profile(user, "Student", "Петров", "ИС", "Г2", None)
-    response = auth.register(client(""), "other", "pass", "student", "петров", "ис", "г2", "", "")
+    response = auth.register(
+        client(""), "other", "pass", "student", "петров", "ис", "г2", "", ""
+    )
     assert response.status_code == 400
-
 
 
 def test_simple_schema(users):
     with database() as db:
-        tables = {row[0] for row in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-        assert tables == {"roles", "users", "sessions", "categories", "topics", "posts", "profile_requests"}
-        assert {row[0] for row in db.execute("SELECT name FROM roles")} == {"student", "teacher", "admin"}
-        assert not db.execute("SELECT 1 FROM categories WHERE title='Архив'").fetchone()
-        assert "description" not in {row[1] for row in db.execute("PRAGMA table_info(users)")}
+        tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert tables == {
+            "roles",
+            "users",
+            "sessions",
+            "categories",
+            "topics",
+            "posts",
+            "profile_requests",
+        }
+        assert {row[0] for row in db.execute("SELECT name FROM roles")} == {
+            "student",
+            "teacher",
+            "admin",
+        }
+        assert not db.execute(
+            "SELECT 1 FROM categories WHERE title='Архив'"
+        ).fetchone()
+        assert "description" not in {
+            row[1] for row in db.execute("PRAGMA table_info(users)")
+        }
 
 
 def test_mute_allows_profile_change(users):
@@ -392,7 +657,7 @@ def test_mute_allows_profile_change(users):
     api.mute(admin, 2, "Спам", 6)
     profile.edit_profile(student, "Student", None, None, "Г2", None)
     api.approve_profile(admin, 1)
-    assert profile.profile(student)["user"]["group_name"] == "Г2"
+    assert profile.profile(student).context["current"]["group_name"] == "Г2"
     assert get_current_user(student)["mute_until"]
 
 
@@ -403,21 +668,22 @@ def test_pending_topic_blocks_category_deletion(users):
     with pytest.raises(HTTPException) as error:
         api.delete_category(admin, category)
     assert error.value.status_code == 409
-    assert len(api.queue(admin)["topics"]) == 1
-
+    assert len(api.pending_items()["topics"]) == 1
 
 
 def test_admin_saves_own_profile(users):
     admin, student, teacher = users
-    before = profile.profile(student)
-    result = profile.edit_profile(admin, "NewAdmin", "Иванов", "ИИТ", "Г2", None)
+    before = profile.profile(student).context["current"]
+    result = profile.edit_profile(
+        admin, "NewAdmin", "Иванов", "ИИТ", "Г2", None
+    )
     assert result == {"saved": True}
-    data = profile.profile(admin)
+    data = profile.profile(admin).context
     assert data["user"]["full_name"] == "Иванов"
-    assert data["user"]["group_name"] == "Г2"
-    assert data["role"] == "admin" and data["user"]["is_verified"]
-    assert not data["requests"] and not api.queue(admin)["profiles"]
-    assert profile.profile(student) == before
+    assert data["current"]["group_name"] == "Г2"
+    assert data["user"]["role_name"] == "admin" and data["user"]["is_verified"]
+    assert not data["latest"] and not api.pending_items()["profiles"]
+    assert profile.profile(student).context["current"] == before
     with pytest.raises(HTTPException):
         profile.edit_profile(admin, "NewAdmin", "Студент", "ИИТ", "Г1", None)
 
@@ -425,10 +691,551 @@ def test_admin_saves_own_profile(users):
 def test_admin_replaces_pending_edit(users):
     admin, student, teacher = users
     with database(True) as db:
-        db.execute("""INSERT INTO profile_requests(user_id,request_type,full_name,institute)
-                      VALUES(1,'edit','Старые данные','ИИТ')""")
+        db.execute("""
+            INSERT INTO profile_requests(user_id, request_type, full_name,
+                institute)
+            VALUES(1, 'edit', 'Старые данные', 'ИИТ')
+        """)
     admin.scope["headers"].append((b"accept", b"text/html"))
     assert "Сохранить изменения" in profile.profile(admin).body.decode()
-    response = profile.edit_profile(admin, "Updated", "Иванов", "ИИТ", "Г2", None)
+    response = profile.edit_profile(
+        admin, "Updated", "Иванов", "ИИТ", "Г2", None
+    )
     assert response.headers["location"] == "/profile?saved=1"
-    assert not api.queue(admin)["profiles"]
+    assert not api.pending_items()["profiles"]
+
+
+def test_denied_posts_skip_video_service(users, monkeypatch):
+    admin, student, teacher = users
+    category = api.save_category(admin, "Section", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "Original")
+    api.review(admin, "topics", 1, True)
+
+    def unexpected_call(text):
+        pytest.fail("Недоступная публикация попала на проверку")
+
+    monkeypatch.setattr(forum, "check_text", unexpected_call)
+    monkeypatch.setattr(
+        forum, "check_topic", lambda title, text: unexpected_call(text)
+    )
+    with pytest.raises(HTTPException):
+        forum.create_topic(student, 999, "Title", "Test")
+    with pytest.raises(HTTPException):
+        forum.create_post(student, 999, "Test")
+    with pytest.raises(HTTPException):
+        forum.edit_topic(teacher, 1, "Test")
+    with pytest.raises(HTTPException):
+        forum.edit_post(teacher, 1, "Test")
+    api.close_topic(admin, 1, True)
+    with pytest.raises(HTTPException):
+        forum.create_post(student, 1, "Test")
+    with pytest.raises(HTTPException):
+        forum.edit_post(student, 1, "Test")
+
+
+def test_closed_during_check(users, monkeypatch):
+    admin, student, teacher = users
+    category = api.save_category(admin, "Section", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "Original")
+    api.review(admin, "topics", 1, True)
+
+    def close_before_reply(text):
+        api.close_topic(admin, 1, True)
+        return text, ""
+
+    monkeypatch.setattr(forum, "check_text", close_before_reply)
+    with pytest.raises(HTTPException) as error:
+        forum.create_post(student, 1, "Reply")
+    assert error.value.status_code == 403
+    with database() as db:
+        assert db.execute("SELECT count(*) FROM posts").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_unchanged_edits_skip_review(users, monkeypatch, enabled):
+    admin, student, _ = users
+    category = api.save_category(admin, "Section", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "First\nSecond")
+    api.review(admin, "topics", 1, True)
+    monkeypatch.setattr(config, "VIDEOCENSOR_ENABLED", enabled)
+
+    def unexpected_check(text):
+        pytest.fail("Неизменённый текст отправлен на проверку")
+
+    monkeypatch.setattr(forum, "check_text", unexpected_check)
+    with database(True) as db:
+        db.execute("UPDATE topics SET updated_at='2020-01-01' WHERE id=1")
+        db.execute("UPDATE posts SET updated_at='2020-01-01' WHERE id=1")
+    for title in ("Title", " Title "):
+        assert (
+            forum.edit_topic(student, 1, title).headers["location"]
+            == "/topics/1?unchanged=1"
+        )
+    assert (
+        forum.edit_post(student, 1, "First\r\nSecond").headers["location"]
+        == "/topics/1?unchanged=1"
+    )
+    with database() as db:
+        for table in ("topics", "posts"):
+            row = db.execute(
+                "SELECT updated_at,needs_review,pending_edit "
+                f"FROM {table} WHERE id=1"
+            ).fetchone()
+            assert tuple(row) == ("2020-01-01", 0, None)
+
+
+def test_unchanged_edit_keeps_pending_version(users, monkeypatch):
+    admin, student, _ = users
+    category = api.save_category(admin, "Section", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "Text")
+    api.review(admin, "topics", 1, True)
+    forum.edit_topic(student, 1, "New title")
+    monkeypatch.setattr(
+        forum, "check_text", lambda text: pytest.fail("Повторная проверка")
+    )
+    forum.edit_topic(student, 1, "Title")
+    forum.edit_topic(student, 1, "New title")
+    assert api.pending_items()["topics"][0]["pending_edit"] == "New title"
+
+
+def test_edit_labels_only_for_published_changes(users, monkeypatch):
+    admin, student, _ = users
+    category = api.save_category(admin, "Section", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "First")
+    api.review(admin, "topics", 1, True)
+    forum.create_post(student, 1, "привет")
+    api.review(admin, "posts", 2, True)
+
+    def page():
+        return forum.topic_page(student, 1).body.decode()
+
+    with database(True) as db:
+        db.execute(
+            "UPDATE posts SET created_at='2026-12-18 05:02:19', "
+            "updated_at='2026-12-18 05:02:25'"
+        )
+        db.execute("UPDATE topics SET created_at='2026-12-18 05:00:00'")
+    assert "Изменено:" not in page() and "Изменена:" not in page()
+    forum.edit_post(student, 2, "Привет всем")
+    assert "Изменено:" not in page()
+    api.review(admin, "posts", 2, False, "Причина")
+    assert "Изменено:" not in page()
+    forum.edit_post(student, 2, "Добрый день")
+    api.review(admin, "posts", 2, True)
+    assert page().count("Изменено:") == 1 and "Изменена:" not in page()
+    monkeypatch.setattr(forum, "check_text", lambda text: (text, ""))
+    forum.edit_topic(student, 1, "New title")
+    assert "Изменена:" in page()
+    forum.edit_post(student, 1, "Updated first post")
+    assert page().count("Изменено:") == 2
+
+
+def test_profile_page_latest_status_and_own_topics(users):
+    admin, student, teacher = users
+    student.scope["headers"].append((b"accept", b"text/html"))
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(student, category, "My topic", "Hello")
+    profile.edit_profile(student, "Updated", None, None, None, None)
+    page = profile.profile(student).body.decode()
+    assert "My topic" in page and 'href="/topics/1"' not in page
+    assert "История заявок" not in page and "Заявка на проверке" in page
+    api.review(admin, "topics", 1, True)
+    api.reject_profile(admin, 1, "Исправьте никнейм")
+    page = profile.profile(student).body.decode()
+    assert 'href="/topics/1"' in page and "Исправьте никнейм" in page
+    teacher.scope["headers"].append((b"accept", b"text/html"))
+    other = profile.profile(teacher).body.decode()
+    assert "My topic" not in other and "Исправьте никнейм" not in other
+
+
+def test_profile_default_name_unchanged(users):
+    admin, student, _ = users
+    student.scope["headers"].append((b"accept", b"text/html"))
+    result = profile.edit_profile(
+        student, "student", "Студент", "ИИТ", "Г1", None
+    )
+    assert "Вы не изменили" in result.body.decode()
+    assert not api.pending_items()["profiles"]
+
+
+def test_dashboard_search(users):
+    admin, student, _ = users
+    profile.edit_profile(student, "Nickname", None, None, None, None)
+    api.approve_profile(admin, 1)
+    for query in (b"q=STUD", b"q=nick"):
+        request = client("admin")
+        request.scope["query_string"] = query
+        page = api.moderation_dashboard(request).body.decode()
+        assert (
+            "/admin/users/2/mute" in page and "/admin/users/3/mute" not in page
+        )
+
+
+def test_dashboard_categories(users):
+    admin, student, _ = users
+    admin.scope["query_string"] = b"dashboard=1"
+    result = api.save_category(admin, "Test section", "Info", 0)
+    assert result.headers["location"] == "/moderation#categories"
+    with database() as db:
+        category = db.execute(
+            "SELECT id FROM categories WHERE title='Test section'"
+        ).fetchone()[0]
+    api.save_category(admin, "Renamed", "", category)
+    link = f"/admin/categories/{category}/delete?dashboard=1"
+    page = api.moderation_dashboard(admin).body.decode()
+    assert "Renamed" in page and link in page
+    forum.create_topic(student, category, "Waiting", "Hello")
+    assert link not in api.moderation_dashboard(admin).body.decode()
+    api.review(admin, "topics", 1, False, "Причина")
+    result = api.delete_category(admin, category)
+    assert result.headers["location"] == "/moderation#categories"
+    assert "Renamed" not in api.moderation_dashboard(admin).body.decode()
+
+
+def test_password_change(users):
+    admin, student, _ = users
+    student.scope["headers"].append((b"accept", b"text/html"))
+    with database(True) as db:
+        db.execute(
+            "INSERT INTO sessions VALUES(?,2,datetime('now','+1 day'))",
+            (digest("other"),),
+        )
+    for old, new, confirm in [
+        ("wrong", "newpass", "newpass"),
+        ("pass", "newpass", "different"),
+        ("pass", "abc", "abc"),
+        ("pass", "pass", "pass"),
+    ]:
+        result = profile.change_password(student, old, new, confirm)
+        assert result.status_code == 400 and b"newpass" not in result.body
+    assert get_current_user(client("other"))
+    result = profile.change_password(student, "pass", "newpass", "newpass")
+    assert result.status_code == 303
+    assert get_current_user(student) and get_current_user(admin)
+    assert not get_current_user(client("other"))
+    assert auth.login(client(""), "student", "pass").status_code == 401
+    assert auth.login(client(""), "student", "newpass").status_code == 303
+    with pytest.raises(HTTPException) as error:
+        profile.change_password(client(""), "pass", "newpass", "newpass")
+    assert error.value.status_code == 401
+
+
+def test_author_profile(users):
+    admin, student, teacher = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(student, category, "Published", "Text")
+    api.review(admin, "topics", 1, True)
+    forum.create_topic(student, category, "Hidden", "Another")
+    with database(True) as db:
+        db.execute(
+            "UPDATE users SET full_name='Иванов Иван Иванович', "
+            "display_name='Public' WHERE id=2"
+        )
+    page = profile.author_profile(teacher, 2).body.decode()
+    assert "Public" in page and "Г1" in page and "Published" not in page
+    assert "ФИО — Иванов Иван Иванович" in page
+    for private in (
+        "Темы автора",
+        "Мои темы",
+        "Hidden",
+        "История заявок",
+        "Сменить пароль",
+        'name="full_name"',
+    ):
+        assert private not in page
+    assert "/users/2" in forum.category_page(teacher, category).body.decode()
+    assert forum.topic_page(teacher, 1).body.decode().count("/users/2") == 2
+    assert "/users/2" not in forum.topic_page(client(""), 1).body.decode()
+    with database(True) as db:
+        db.execute("UPDATE users SET is_verified=0 WHERE id=3")
+    for viewer, target, status in [
+        (client(""), 2, 401),
+        (teacher, 2, 403),
+        (student, 3, 404),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            profile.author_profile(viewer, target)
+        assert error.value.status_code == status
+
+
+def test_admin_skips_moderation(users, monkeypatch):
+    admin, student, _ = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+
+    def unexpected_check(*args):
+        pytest.fail("Проверка публикации администратора")
+
+    for name in ("check_text", "check_topic", "check_frequency"):
+        monkeypatch.setattr(forum, name, unexpected_check)
+    forum.create_topic(admin, category, "Title", "Hello")
+    forum.create_post(admin, 1, "Hello")
+    forum.edit_topic(admin, 1, "Updated title")
+    forum.edit_post(admin, 2, "Updated reply")
+    page = forum.topic_page(student, 1).body.decode()
+    assert "Updated title" in page and "Updated reply" in page
+    assert (
+        not api.pending_items()["topics"] and not api.pending_items()["posts"]
+    )
+    api.close_topic(admin, 1, True)
+    with pytest.raises(HTTPException) as error:
+        forum.create_post(admin, 1, "Closed")
+    assert error.value.status_code == 403
+
+
+def test_profile_names_and_moderation_links(users):
+    admin, student, teacher = users
+    with database(True) as db:
+        db.execute(
+            "UPDATE users SET full_name='ФИО администратора' WHERE id=1"
+        )
+        db.execute(
+            "UPDATE users SET full_name='Петров Пётр Петрович', "
+            "position='Доцент' WHERE id=3"
+        )
+    assert (
+        "ФИО администратора"
+        not in profile.author_profile(student, 1).body.decode()
+    )
+    profile.edit_profile(
+        teacher, "Lecturer", "Новое ФИО", "ИИТ", None, "Доцент"
+    )
+    page = profile.author_profile(student, 3).body.decode()
+    assert "Петров Пётр Петрович" in page and "Новое ФИО" not in page
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "Hello")
+    page = api.moderation_dashboard(admin).body.decode()
+    assert '<a href="/users/2">student</a>' in page
+    assert '<a href="/users/3">teacher</a>' in page
+    assert '<a href="/users/3">Открыть профиль</a>' in page
+    api.approve_profile(admin, 1)
+    assert "Новое ФИО" in profile.author_profile(student, 3).body.decode()
+
+
+def test_registration_profile_for_admin(users):
+    admin, student, _ = users
+    auth.register(
+        client(""),
+        "newuser",
+        "pass",
+        "student",
+        "Заявитель",
+        "ИИТ",
+        "Группа",
+        "",
+        "",
+    )
+    with database() as db:
+        uid = db.execute(
+            "SELECT id FROM users WHERE username='newuser'"
+        ).fetchone()[0]
+    assert (
+        f'href="/users/{uid}">newuser</a>'
+        in api.moderation_dashboard(admin).body.decode()
+    )
+    assert (
+        "Аккаунт ещё не подтверждён"
+        in profile.author_profile(admin, uid).body.decode()
+    )
+    with pytest.raises(HTTPException) as error:
+        profile.author_profile(student, uid)
+    assert error.value.status_code == 404
+
+
+def test_delete_profile_keeps_posts(users):
+    admin, student, teacher = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "First")
+    api.review(admin, "topics", 1, True)
+    forum.create_post(teacher, 1, "Second")
+    api.review(admin, "posts", 2, True)
+    forum.create_post(student, 1, "Pending")
+    profile.edit_profile(student, "Alias", None, None, None, None)
+    with pytest.raises(HTTPException):
+        profile.delete_profile(student, "wrong")
+    assert get_current_user(student)
+    for account in (student, teacher):
+        assert profile.delete_profile(account, "pass").status_code == 303
+        assert not get_current_user(account)
+    assert not api.pending_items()["profiles"]
+    assert "Удалённый профиль" in api.moderation_dashboard(admin).body.decode()
+    assert [person["id"] for person in api.users()] == [1]
+    for uid in (-1, 2, 3):
+        with pytest.raises(HTTPException) as error:
+            profile.author_profile(admin, uid)
+        assert error.value.status_code == 404
+    page = forum.topic_page(admin, 1).body.decode()
+    assert page.count("Удалённый профиль") == 3 and "/users/-1" not in page
+    assert "First" in page and "Second" in page and "Pending" not in page
+    assert (
+        "Удалённый профиль"
+        in forum.category_page(client(""), category).body.decode()
+    )
+    assert auth.login(client(""), "student", "pass").status_code == 401
+    with database() as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_only_owner_assigns_admin(users):
+    admin, student, owner = users
+    with database(True) as db:
+        db.execute(
+            "UPDATE users SET username='Rezhek',is_owner=1,role_id=(SELECT "
+            "id FROM roles WHERE name='admin') WHERE id=3"
+        )
+    assert (
+        "Назначить администратором"
+        in api.moderation_dashboard(owner).body.decode()
+    )
+    assert (
+        "Назначить администратором"
+        not in api.moderation_dashboard(admin).body.decode()
+    )
+    with pytest.raises(HTTPException) as error:
+        api.set_admin(admin, 2, True)
+    assert error.value.status_code == 403
+    with pytest.raises(HTTPException):
+        api.set_admin(owner, 3, False)
+    with pytest.raises(HTTPException):
+        profile.delete_profile(owner, "pass")
+    api.set_admin(owner, 2, True)
+    assert get_current_user(student)["role_name"] == "admin"
+    with pytest.raises(HTTPException):
+        api.set_admin(student, 1, False)
+    assert (
+        "Снять права администратора"
+        in api.moderation_dashboard(owner).body.decode()
+    )
+    api.set_admin(owner, 2, False)
+    assert get_current_user(student)["role_name"] == "student"
+    with database(True) as db:
+        db.execute("UPDATE users SET position='Доцент' WHERE id=1")
+    api.set_admin(owner, 1, False)
+    assert get_current_user(admin)["role_name"] == "teacher"
+    with database(True) as db:
+        db.execute("UPDATE users SET is_verified=0 WHERE id=2")
+    with pytest.raises(HTTPException):
+        api.set_admin(owner, 2, True)
+
+
+def test_only_visible_replies_are_counted(users):
+    admin, student, _ = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(admin, category, "Title", "First")
+
+    def page():
+        return forum.category_page(student, category).body.decode()
+
+    assert "Ответов: 0" in page()
+    forum.create_post(student, 1, "Pending")
+    assert "Ответов: 0" in page()
+    api.review(admin, "posts", 2, True)
+    assert "Ответов: 1" in page()
+    forum.delete_post(student, 2)
+    assert "Ответов: 0" in page()
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_review_after_topic_deletion(users, approve):
+    admin, student, _ = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(admin, category, "Title", "First")
+    forum.create_post(student, 1, "Pending")
+    assert api.pending_items()["posts"]
+    forum.delete_topic(admin, 1)
+    assert not api.pending_items()["posts"]
+    with pytest.raises(HTTPException) as error:
+        api.review(admin, "posts", 2, approve)
+    assert error.value.status_code == 404
+    with database() as db:
+        row = db.execute(
+            "SELECT is_hidden,needs_review,is_deleted FROM posts WHERE id=2"
+        ).fetchone()
+        assert tuple(row) == (1, 1, 0)
+
+
+def test_moderation_reason_only_for_rejection(users):
+    admin, student, _ = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(student, category, "Title", "First")
+    profile.edit_profile(student, "Nickname", None, None, None, None)
+    page = api.moderation_dashboard(admin).body.decode()
+    publications = page.split('<h2 id="profiles">')[0]
+    assert "/moderation/review/topics/" in publications
+    approve, reject = publications.split("<details>", 1)
+    assert 'name="reason"' not in approve and 'name="reason"' in reject
+    with pytest.raises(HTTPException):
+        api.review(admin, "topics", 1, False, "  ")
+    api.review(admin, "topics", 1, False, "Исправьте формулировку")
+    assert "Исправьте формулировку" in profile.profile(student).body.decode()
+    assert (
+        "Исправьте формулировку"
+        not in profile.author_profile(admin, 2).body.decode()
+    )
+    assert "Причина отклонения" in page
+
+
+def test_setup_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATABASE_URL", str(tmp_path / "setup.db"))
+    init_db()
+    request = client("")
+    request.scope.update(
+        path="/setup",
+        scheme="http",
+        server=("127.0.0.1", 8000),
+        client=("127.0.0.1", 12345),
+    )
+    home = forum.forum_home(client(""))
+    assert home.status_code == 303 and home.headers["location"] == "/setup"
+    assert auth.register_page(request).headers["location"] == "/setup"
+    assert (
+        auth.register(
+            request, "first", "pass", "student", "Name", "Inst", "G", "", ""
+        ).headers["location"]
+        == "/setup"
+    )
+    assert "Создать администратора" in auth.setup_page(request).body.decode()
+    with pytest.raises(HTTPException):
+        auth.create_first_admin(
+            request, "Owner", "Name", "password", "different"
+        )
+    response = auth.create_first_admin(
+        request, "Owner", "Name", "password", "password"
+    )
+    token = response.headers["set-cookie"].split(";")[0].split("=")[1]
+    owner = get_current_user(client(token))
+    assert (
+        owner["is_owner"]
+        and owner["is_verified"]
+        and owner["role_name"] == "admin"
+    )
+    for visitor in (client(""), client(token)):
+        assert "Категории форума" in forum.forum_home(visitor).body.decode()
+    with pytest.raises(HTTPException) as error:
+        auth.create_first_admin(
+            request, "Other", "Name", "password", "password"
+        )
+    assert error.value.status_code == 403
+    with pytest.raises(HTTPException):
+        auth.setup_page(request)
+    with database() as db:
+        assert db.execute("SELECT count(*) FROM users").fetchone()[0] == 1
+
+
+def test_rejection_comments(users):
+    admin, student, teacher = users
+    category = api.save_category(admin, "New", "", 0)["id"]
+    forum.create_topic(admin, category, "Title", "First")
+    forum.create_post(student, 1, "Reply")
+    api.review(admin, "posts", 2, False, "Причина ответа")
+    forum.create_post(student, 1, "Published")
+    api.review(admin, "posts", 3, True, "Ignored")
+    forum.edit_post(student, 3, "New version")
+    api.review(admin, "posts", 3, False, "Причина правки")
+    page = profile.profile(student).body.decode()
+    assert (
+        "Причина ответа" in page
+        and "Причина правки" in page
+        and "Ignored" not in page
+    )
+    assert "Причина ответа" not in profile.profile(teacher).body.decode()
+    assert "Published" in forum.topic_page(teacher, 1).body.decode()

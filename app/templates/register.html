@@ -2,55 +2,60 @@
 {% block title %}{{ "Повторная заявка" if user else "Регистрация" }}{% endblock %}
 
 {% block content %}
-<section class="panel auth">
+<section class="panel access registration">
     <h1>{{ "Повторная заявка" if user else "Регистрация" }}</h1>
-    {% if review_reason %}<p>Причина отказа — {{ review_reason }}</p>{% endif %}
-    {% if error %}
-        <p class="error">{{ error }}</p>
+    {% if review_reason %}
+        <p class="error" role="alert">Причина отказа — {{ review_reason }}</p>
+    {% elif not user %}
+        <p class="muted">Читать форум можно сразу. Создавать темы и отвечать — после подтверждения профиля администратором.</p>
     {% endif %}
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <form method="post" action="{{ '/register/retry' if user else '/register' }}">
-        <div>
-            <label for="role">Кто вы:</label>
-            <select id="role" name="role" required>
-                <option value="student" {% if role == 'student' %}selected{% endif %}>Студент</option>
-                <option value="teacher" {% if role == 'teacher' %}selected{% endif %}>Преподаватель</option>
-            </select>
+        <div class="field-pair">
+            <label>Тип профиля
+                <select id="role" name="role" required>
+                    <option value="student" {% if role == 'student' %}selected{% endif %}>Студент</option>
+                    <option value="teacher" {% if role == 'teacher' %}selected{% endif %}>Преподаватель</option>
+                </select>
+            </label>
+            <label>Институт
+                <input id="institute" name="institute" value="{{ institute or '' }}" required>
+            </label>
         </div>
-        <div>
-            <label for="full_name">ФИО:</label>
-            <input id="full_name" type="text" name="full_name" value="{{ full_name or '' }}" required>
+        <label>ФИО
+            <input id="full_name" name="full_name" value="{{ full_name or '' }}" autocomplete="name" required>
+        </label>
+        <div id="student-fields" {% if role == 'teacher' %}hidden{% endif %}>
+            <label>Учебная группа
+                <input id="group_name" name="group_name" value="{{ group_name or '' }}">
+            </label>
         </div>
-        <div id="student-fields">
-            <label for="group_name">Учебная группа:</label>
-            <input id="group_name" type="text" name="group_name" value="{{ group_name or '' }}">
-        </div>
-        <div id="teacher-fields">
-            <label for="position">Должность:</label>
-            <input id="position" type="text" name="position" value="{{ position or '' }}">
-            <label for="irnitu_url">Ссылка на страницу на сайте ИрНИТУ:</label>
-            <input id="irnitu_url" type="url" name="irnitu_url" value="{{ irnitu_url or '' }}" placeholder="https://www.istu.edu/">
-        </div>
-        <div>
-            <label for="institute">Институт:</label>
-            <input id="institute" type="text" name="institute" value="{{ institute or '' }}" required>
-        </div>
-        {% if user %}
-            <button type="submit">Отправить повторно</button>
-        {% else %}
-            <div>
-                <label for="username">Логин:</label>
-                <input id="username" type="text" name="username" value="{{ username or '' }}" minlength="3" required>
+        <div id="teacher-fields" {% if role != 'teacher' %}hidden{% endif %}>
+            <div class="field-pair">
+                <label>Должность
+                    <input id="position" name="position" value="{{ position or '' }}">
+                </label>
+                <label>Страница на сайте ИрНИТУ
+                    <input id="irnitu_url" type="url" name="irnitu_url" value="{{ irnitu_url or '' }}" placeholder="https://www.istu.edu/">
+                </label>
             </div>
-            <div>
-                <label for="password">Пароль:</label>
-                <input id="password" type="password" name="password" minlength="4" required>
+        </div>
+        {% if not user %}
+            <div class="field-pair">
+                <label>Логин
+                    <input id="username" name="username" value="{{ username or '' }}" minlength="3"
+                           autocomplete="username" placeholder="От 3 символов" required>
+                </label>
+                <label>Пароль
+                    <input id="password" type="password" name="password" minlength="4"
+                           autocomplete="new-password" placeholder="От 4 символов" required>
+                </label>
             </div>
-            <button type="submit">Зарегистрироваться</button>
         {% endif %}
+        <button type="submit">{{ "Отправить повторно" if user else "Зарегистрироваться" }}</button>
     </form>
     {% if not user %}
-    <p>После регистрации вы сможете просматривать форум. Для публикации сообщений профиль должен пройти проверку администратором.</p>
-    <p><a href="/login">Уже есть аккаунт? Войти</a></p>
+        <p class="access-footer">Уже есть аккаунт? <a href="/login">Войти</a></p>
     {% endif %}
     <script>
         const roleSelect = document.getElementById('role');

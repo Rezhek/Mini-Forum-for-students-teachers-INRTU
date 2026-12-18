@@ -1,23 +1,34 @@
 {% extends "base.html" %}
-{% block title %}Вход{% endblock %}
+{% block title %}{{ "Первый администратор" if setup else "Вход" }}{% endblock %}
 
 {% block content %}
-<section class="panel auth">
-    <h1>Вход</h1>
-    {% if error %}
-        <p class="error">{{ error }}</p>
+<section class="panel access">
+    <h1>{{ "Первый администратор" if setup else "Вход на форум" }}</h1>
+    {% if setup %}
+        <p class="muted">Этот аккаунт получит права владельца форума.</p>
     {% endif %}
-    <form method="post" action="/login">
-        <div>
-            <label for="username">Логин:</label>
-            <input id="username" type="text" name="username" value="{{ username or '' }}" required>
-        </div>
-        <div>
-            <label for="password">Пароль:</label>
-            <input id="password" type="password" name="password" required>
-        </div>
-        <button type="submit">Войти</button>
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="{{ '/setup' if setup else '/login' }}">
+        {% if setup %}
+            <label>ФИО<input name="full_name" autocomplete="name" required></label>
+        {% endif %}
+        <label>Логин
+            <input name="username" value="{{ username or '' }}" autocomplete="username"
+                   {% if setup %}minlength="3" placeholder="От 3 символов"{% endif %} required>
+        </label>
+        <label>Пароль
+            <input type="password" name="password" autocomplete="{{ 'new-password' if setup else 'current-password' }}"
+                   {% if setup %}minlength="8" placeholder="От 8 символов"{% endif %} required>
+        </label>
+        {% if setup %}
+            <label>Повторите пароль
+                <input type="password" name="password_confirm" autocomplete="new-password" minlength="8" required>
+            </label>
+        {% endif %}
+        <button type="submit">{{ "Создать администратора" if setup else "Войти" }}</button>
     </form>
-    <p><a href="/register">Нет аккаунта? Зарегистрироваться</a></p>
+    {% if not setup %}
+        <p class="access-footer">Нет аккаунта? <a href="/register">Зарегистрироваться</a></p>
+    {% endif %}
 </section>
 {% endblock %}

@@ -1,25 +1,28 @@
 {% extends "base.html" %}
 {% block title %}{{ topic.title }}{% endblock %}
 
+{% block page_class %}board discussion{% endblock %}
 {% block content %}
-<p>
-    <a href="/">Главная</a> /
-    <a href="/categories/{{ topic.category_id }}">{{ topic.category_title }}</a>
-</p>
+{% if request.query_params.get("unchanged") == "1" %}
+    <p class="panel" role="status">Нет новых изменений. Повторная проверка не требуется.</p>
+{% endif %}
+<nav class="crumbs" aria-label="Навигация">
+    <a href="/">Главная</a> / <a href="/categories/{{ topic.category_id }}">{{ topic.category_title }}</a>
+</nav>
 
-<section class="panel">
-    <h1>{{ topic.title }}</h1>
-    <div class="muted">
-        Автор: {{ topic.display_name or topic.username }}
-        · {{ topic.created_at }}
-        {% if topic.updated_at and topic.updated_at != topic.created_at %}
-            · Изменена: {{ topic.updated_at }}
+<section class="discussion-title">
+    <div class="page-heading">
+        <h1>{{ topic.title }}</h1>
+        {% if topic.is_closed %}
+            <span class="badge">Тема закрыта</span>
+        {% elif can_post %}
+            <a class="jump" href="#reply">Ответить</a>
         {% endif %}
     </div>
-
-    {% if topic.is_closed %}
-        <p><b>Тема закрыта администратором. Новые ответы недоступны.</b></p>
-    {% endif %}
+    <div class="muted">
+        Автор: {{ author_link(topic) }} · {{ topic.created_at }}
+        {% if topic.edited_at %} · Изменена: {{ topic.edited_at }}{% endif %}
+    </div>
 
     {% if can_manage_topic %}
         <details>
@@ -58,19 +61,16 @@
     {% endif %}
 </section>
 
-<h2>Сообщения</h2>
-
+<h2>Сообщения ({{ posts|length }})</h2>
 {% for post in posts %}
 <article class="post">
-    <div class="muted">
-        {{ post.display_name or post.username }}
-        · {{ post.created_at }}
-
-        {% if post.updated_at and post.updated_at != post.created_at %}
-            · Изменено: {{ post.updated_at }}
-        {% endif %}
+    <div class="post-meta">
+        <strong>{{ author_link(post) }}</strong>
+        <span class="muted">
+            {{ post.created_at }}
+            {% if post.edited_at %} · Изменено: {{ post.edited_at }}{% endif %}
+        </span>
     </div>
-
     <div class="post-content">{{ post.content }}</div>
 
     {% set can_edit = user and user.id == post.author_id and not topic.is_closed and not user.mute_until %}
@@ -81,7 +81,7 @@
 
             {% if can_edit %}
             <form method="post" action="/posts/{{ post.id }}/edit">
-                <textarea name="content" maxlength="10000" required>{{ post.content }}</textarea>
+                <textarea aria-label="Изменить сообщение" name="content" maxlength="10000" required>{{ post.content }}</textarea>
                 <button type="submit">Сохранить изменения</button>
             </form>
 
@@ -112,10 +112,10 @@
     Тема закрыта. Она доступна только для чтения.
 </section>
 {% elif can_post %}
-<section class="panel">
-    <h2>Ответить</h2>
+<section class="panel" id="reply">
+    <h2><label for="reply-text">Ответить</label></h2>
     <form method="post" action="/topics/{{ topic.id }}/posts">
-        <textarea name="content" maxlength="10000" required></textarea>
+        <textarea id="reply-text" name="content" maxlength="10000" required></textarea>
         <button type="submit">Отправить ответ</button>
     </form>
 </section>

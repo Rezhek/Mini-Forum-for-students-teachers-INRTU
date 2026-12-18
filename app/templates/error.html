@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<section class="panel auth">
+    <p class="muted">Ошибка {{ code }}</p>
+    <h1>{{ title }}</h1>
+    <p role="alert">{{ message }}</p>
+    {% if code == 401 %}<p><a href="/login">Войти в аккаунт</a></p>{% endif %}
+    <a href="/">Вернуться к категориям</a>
+</section>
+{% endblock %}

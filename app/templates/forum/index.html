@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 
+{% block page_class %}home{% endblock %}
 {% block content %}
 <h1>Категории форума</h1>
-<p class="muted">Обсуждения студентов и преподавателей ИрНИТУ</p>
+<p class="muted">Форум студентов и преподавателей ИрНИТУ</p>
 
 {% if user and not user.is_verified and user.role_name != 'admin' %}
     {% if registration and registration.status == 'rejected' %}
@@ -16,12 +17,9 @@
     {% endif %}
 {% endif %}
 
-<div class="categories">
+<nav class="categories" aria-label="Категории форума">
     {% for category in categories %}
         <a class="category" href="/categories/{{ category.id }}">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M2 5h8l2 2h10v13H2z M2 10h20"/>
-            </svg>
             <div>
                 <h2>{{ category.title }}</h2>
                 {% if category.description %}<p>{{ category.description }}</p>{% endif %}
@@ -31,5 +29,5 @@
     {% else %}
         <p>Пока нет категорий форума.</p>
     {% endfor %}
-</div>
+</nav>
 {% endblock %}

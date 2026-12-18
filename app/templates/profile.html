@@ -1,17 +1,49 @@
 {% extends "base.html" %}
-{% block title %}Мой профиль{% endblock %}
+{% block title %}{{ author.nickname if author else 'Мой профиль' }}{% endblock %}
 
+{% block page_class %}profile{% endblock %}
 {% block content %}
-<section class="panel auth">
-    <h1>Мой профиль</h1>
-    <p class="muted">{{ current.username }} · {{ 'Аккаунт подтверждён' if user.is_verified else 'Аккаунт не подтверждён' }}</p>
+{% set roles = {'admin': 'Администратор', 'teacher': 'Преподаватель', 'student': 'Студент'} %}
+{% if author %}
+<section class="panel public-profile">
+    <div class="page-heading">
+        <h1>{{ author.nickname }}</h1>
+        <span class="badge">{{ roles[author.role] }}</span>
+    </div>
+    {% if author.role in ('student', 'teacher') %}
+        {% if author.is_verified %}
+            <p>ФИО — {{ author.full_name or 'Не указано' }}</p>
+        {% else %}
+            <p class="muted">Аккаунт ещё не подтверждён.</p>
+        {% endif %}
+    {% endif %}
+    {% if author.institute %}<p>Институт — {{ author.institute }}</p>{% endif %}
+    {% if author.group_name %}<p>Учебная группа — {{ author.group_name }}</p>{% endif %}
+    {% if author.position %}<p>Должность — {{ author.position }}</p>{% endif %}
+</section>
+{% else %}
+<h1>Мой профиль</h1>
+<p class="muted">{{ current.username }} · {{ roles[user.role_name] }}</p>
+
+<div class="profile-columns">
+<div>
+<section class="panel">
+    <div class="page-heading">
+        <h2>Личные данные</h2>
+        <span class="badge">{{ 'Аккаунт подтверждён' if user.is_verified else 'Аккаунт не подтверждён' }}</span>
+    </div>
     {% set is_admin = user.role_name == 'admin' %}
     {% if is_admin %}
         {% if request.query_params.get('saved') == '1' %}
             <p role="status">Изменения сохранены.</p>
         {% endif %}
     {% elif not user.is_verified %}
-        <a href="/">Проверить статус регистрации на главной</a>
+        {% if latest and latest.status == 'rejected' %}
+            <p class="error">Заявка на регистрацию отклонена. {{ latest.review_reason }}</p>
+            <a href="/register/retry">Исправить и отправить заявку повторно</a>
+        {% elif latest and latest.status == 'pending' %}
+            <p role="status">Заявка на регистрацию ожидает проверки.</p>
+        {% endif %}
     {% elif latest and latest.status == 'pending' %}
         <p role="status">Заявка на проверке. До одобрения действуют прежние данные.</p>
     {% elif latest and latest.request_type == 'edit' and latest.status == 'rejected' %}
@@ -22,12 +54,16 @@
         {% set editable = is_admin or not (latest and latest.status == 'pending') %}
         <form method="post" action="/profile">
             <label>ФИО<input name="full_name" value="{{ form.full_name or '' }}" required {% if not editable %}readonly{% endif %}></label>
-            <label>Институт<input name="institute" value="{{ form.institute or '' }}" required {% if not editable %}readonly{% endif %}></label>
+            <div class="field-pair">
+                <label>Институт<input name="institute" value="{{ form.institute or '' }}" required {% if not editable %}readonly{% endif %}></label>
+                {% if current.position %}
+                    <label>Должность<input name="position" value="{{ form.position }}" required {% if not editable %}readonly{% endif %}></label>
+                {% else %}
+                    <label>Учебная группа<input name="group_name" value="{{ form.group_name or '' }}" required {% if not editable %}readonly{% endif %}></label>
+                {% endif %}
+            </div>
             {% if current.position %}
-                <label>Должность<input name="position" value="{{ form.position }}" required {% if not editable %}readonly{% endif %}></label>
-                <p>Страница преподавателя · {{ current.irnitu_url or '—' }}</p>
-            {% else %}
-                <label>Учебная группа<input name="group_name" value="{{ form.group_name or '' }}" required {% if not editable %}readonly{% endif %}></label>
+                <p class="muted">Страница преподавателя · {{ current.irnitu_url or '—' }}</p>
             {% endif %}
             <label>Никнейм<input name="display_name" value="{{ form.display_name or current.username }}" maxlength="50" required {% if not editable %}readonly{% endif %}></label>
             {% if is_admin %}
@@ -39,4 +75,63 @@
         </form>
     {% endif %}
 </section>
+
+<section class="panel" id="password">
+    {% if request.query_params.get('password_changed') == '1' %}
+        <p role="status">Пароль изменён. Остальные сеансы завершены.</p>
+    {% endif %}
+    <details {% if password_error %}open{% endif %}>
+        <summary>Сменить пароль</summary>
+        {% if password_error %}<p class="error" role="alert">{{ password_error }}</p>{% endif %}
+        <form method="post" action="/profile/password#password">
+            <label>Текущий пароль<input type="password" name="current_password" autocomplete="current-password" required></label>
+            <label>Новый пароль<input type="password" name="new_password" autocomplete="new-password" minlength="4" required></label>
+            <label>Повторите новый пароль<input type="password" name="confirm_password" autocomplete="new-password" minlength="4" required></label>
+            <p class="muted">После смены пароля на других устройствах потребуется войти заново.</p>
+            <button>Сменить пароль</button>
+        </form>
+    </details>
+</section>
+
+{% if not user.is_owner %}
+<details class="panel delete-profile">
+    <summary>Удалить профиль</summary>
+    <p>Профиль и заявки будут удалены без возможности восстановления. Все сеансы завершатся.
+        Темы и ответы останутся на форуме с подписью «Удалённый профиль».</p>
+    <form method="post" action="/profile/delete" onsubmit="return confirm('Удалить профиль навсегда?')">
+        <label>Текущий пароль<input type="password" name="password" autocomplete="current-password" required></label>
+        <button class="danger">Удалить профиль навсегда</button>
+    </form>
+</details>
+{% endif %}
+</div>
+<aside>
+{% if rejections %}
+<section class="panel profile-list">
+    <h2>Последние отклонения</h2>
+    {% for item in rejections %}
+        <p><strong>{{ item.kind }} · «{{ item.title }}»</strong><br>
+            <span class="muted">{{ item.review_reason }}</span></p>
+    {% endfor %}
+</section>
+{% endif %}
+
+<section class="panel profile-list">
+    <h2>Мои темы <span class="badge">{{ topics|length }}</span></h2>
+    {% for topic in topics %}
+        <p>
+            {% if topic.is_hidden %}
+                {{ topic.title }} <span class="badge">На проверке</span>
+            {% else %}
+                <a href="/topics/{{ topic.id }}">{{ topic.title }}</a>
+                {% if topic.needs_review %}<br><span class="muted">Изменение заголовка на проверке</span>{% endif %}
+            {% endif %}
+        </p>
+    {% else %}
+        <p class="muted">Вы пока не создавали тем.</p>
+    {% endfor %}
+</section>
+</aside>
+</div>
+{% endif %}
 {% endblock %}
